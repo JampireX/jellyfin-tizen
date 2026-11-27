@@ -100,3 +100,4 @@ python samsung-certificate.py --duid DUID_НОВОГО_ТВ
 | `Wrong password for the existing keystore` | В папке уже есть сертификат автора с другим паролем: введи тот пароль, используй другую `--out` или `--new-author` |
 | `Can't connect to the TV …` | Для `--tv`: Host PC IP на ТВ должен быть IP этого ПК, после смены — перезагрузка ТВ. Или возьми DUID с NAS |
 | `Can't reach https://svdca.samsungqbe.com … (try --insecure …)` | Сеть подменяет TLS (корпоративный прокси, антивирус): попробуй `--insecure` |
+| `The 'cryptography' package is required` после установки | Скрипт запустил другой Python, чем тот, куда ставился пакет (на ПК их несколько). Выполни команду, которую скрипт напечатал под сообщением, или запусти той же версией: `py -3.12 samsung-certificate.py …` |

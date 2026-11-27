@@ -236,6 +236,34 @@ class CliTest(unittest.TestCase):
         self.assertEqual(self.service.requests, [])
 
 
+class DependencyTest(unittest.TestCase):
+    """The script names the Python that runs it, so that the package is installed into the right one."""
+
+    def run_with_fake_cryptography(self, init):
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / "cryptography"
+            package.mkdir()
+            (package / "__init__.py").write_text(init)
+            env = dict(os.environ, PYTHONPATH=tmp)
+            return subprocess.run([sys.executable, str(SCRIPT), "--help"], env=env, capture_output=True, text=True)
+
+    def test_missing_package(self):
+        r = self.run_with_fake_cryptography("raise ImportError('missing')")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("The 'cryptography' package is required", r.stderr)
+        self.assertIn('"{}" -m pip install cryptography'.format(sys.executable), r.stderr)
+
+    def test_old_package(self):
+        r = self.run_with_fake_cryptography("__version__ = '39.0.2'")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("cryptography 40 or newer is required (found 39.0.2)", r.stderr)
+        self.assertIn('"{}" -m pip install --upgrade cryptography'.format(sys.executable), r.stderr)
+
+    def test_shebang_is_not_env(self):
+        # `py script.py` on Windows follows `/usr/bin/env python3` to PATH and may run another Python
+        self.assertEqual(SCRIPT.read_text().splitlines()[0], "#!/usr/bin/python3")
+
+
 def keys_of(cert):
     san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     prefix = "URN:tizen:deviceid="
