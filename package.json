@@ -10,7 +10,8 @@
   "scripts": {
     "build": "gulp",
     "postinstall": "gulp",
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "test:boot": "node test/integration/boot.mjs"
   },
   "devDependencies": {
     "acorn": "8.19.0",

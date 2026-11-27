@@ -114,7 +114,7 @@
         }
     };
 
-    // Texts in the language of the TV (English if not translated)
+    // Texts in the display language chosen in Jellyfin Web, else the language of the TV (English if not translated)
     var texts = { en: {} };
 
     T.addTexts = function (language, values) {
@@ -126,8 +126,17 @@
         }
     };
 
+    // Jellyfin Web's current culture (globalize.getCurrentLocale(), e.g. "ru", "en-us"), set once the user settings
+    // are loaded; navigator.language until then
     T.language = function () {
-        return String(navigator.language || 'en').slice(0, 2).toLowerCase();
+        var globalize = T.web && T.web.globalize;
+        var locale = globalize && typeof globalize.getCurrentLocale === 'function'
+            ? T.tryCall('globalize.getCurrentLocale', function () {
+                return globalize.getCurrentLocale();
+            }, null)
+            : null;
+
+        return String(locale || navigator.language || 'en').slice(0, 2).toLowerCase();
     };
 
     T.t = function (key) {

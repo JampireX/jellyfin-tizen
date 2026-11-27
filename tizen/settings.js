@@ -16,6 +16,7 @@
         '.tizenSettingsItem{display:block;width:100%;margin:.4em 0;padding:.8em 1em;text-align:left;font:inherit;color:inherit;',
         'background:#303030;border:0;border-radius:.2em}',
         '.tizenSettingsItem:focus{background:#00a4dc;outline:0}',
+        '.tizenSettingsItem[aria-disabled=true]{opacity:.6}',
         '.tizenSettingsInfo{margin-top:1em;font-size:.8em;opacity:.8;white-space:pre-line}',
         '.tizenSettingsStatus{margin-top:.8em;min-height:1.4em}'
     ].join('');
@@ -107,6 +108,33 @@
         }
     }
 
+    // The button stays focusable while sending (a disabled button would lose the focus of the remote): it's marked and
+    // further presses are ignored
+    function sendLog(button) {
+        if (button.getAttribute('aria-disabled') === 'true') {
+            return;
+        }
+
+        var current = dialog;
+
+        function finish(status) {
+            button.removeAttribute('aria-disabled');
+
+            if (dialog === current) {
+                setStatus(status);
+            }
+        }
+
+        button.setAttribute('aria-disabled', 'true');
+        setStatus(T.t('settingsSending'));
+
+        T.logs.upload('client settings').then(function (fileName) {
+            finish(T.t('logSent', fileName));
+        }, function (err) {
+            finish(T.t('logNotSent', err.message));
+        });
+    }
+
     function onClick(e) {
         var button = e.target.closest ? e.target.closest('button') : null;
 
@@ -121,16 +149,7 @@
         } else if (button.classList.contains('tizenSettingsLog')) {
             T.settings.set('logUpload', T.logs.autoUploadEnabled() ? 'off' : 'auto');
         } else if (button.classList.contains('tizenSettingsSend')) {
-            setStatus(T.t('settingsSending'));
-            T.logs.upload('client settings').then(function (fileName) {
-                if (dialog) {
-                    setStatus(T.t('logSent', fileName));
-                }
-            }, function (err) {
-                if (dialog) {
-                    setStatus(T.t('logNotSent', err.message));
-                }
-            });
+            sendLog(button);
         } else if (button.classList.contains('tizenSettingsClose')) {
             close();
             return;

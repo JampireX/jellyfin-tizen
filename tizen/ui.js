@@ -7,8 +7,9 @@
 (function (T) {
     'use strict';
 
-    // Font size of the TV layout in jellyfin-web (src/styles/fonts.scss)
-    var TV_LAYOUT_FONT_SIZE = 125;
+    // Root font size of Jellyfin Web on TVs at 1080p (px): TVs get src/styles/fonts.sized.scss (see loadFonts in
+    // src/index.jsx), 27px for window heights from 1000px, which every scaled window has
+    var TV_FONT_SIZE = 27;
 
     T.addTexts('en', {
         found: 'Found on your network',
@@ -27,7 +28,7 @@
         var style = document.getElementById('tizenUiScale');
 
         if (scale > 1.05) {
-            css = 'html.layout-tv{font-size:' + (TV_LAYOUT_FONT_SIZE * scale).toFixed(2) + '%}';
+            css = 'html.layout-tv{font-size:' + (TV_FONT_SIZE * scale).toFixed(2) + 'px}';
         }
 
         if (!style) {
@@ -75,6 +76,14 @@
             });
         }
 
+        function serverButton(server) {
+            return '<button is="emby-button" type="button" class="raised block button-alt tizenFoundServer" data-address="'
+                + T.escapeHtml(server.Address) + '"><span>' + T.escapeHtml(server.Name) + ' — '
+                + T.escapeHtml(server.Address.replace(/^https?:\/\//, '')) + '</span></button>';
+        }
+
+        // Re-rendered only when something changed; new servers are added below the shown ones, so that the focus
+        // stays on the button the user is on
         function render(scan) {
             if (!document.body.contains(box)) {
                 return false;
@@ -83,16 +92,48 @@
             var html;
 
             if (scan.servers.length) {
-                html = '<h3>' + T.escapeHtml(T.t('found')) + '</h3>' + scan.servers.map(function (server) {
-                    return '<button is="emby-button" type="button" class="raised block button-alt tizenFoundServer" data-address="'
-                        + T.escapeHtml(server.Address) + '"><span>' + T.escapeHtml(server.Name) + ' — '
-                        + T.escapeHtml(server.Address.replace(/^https?:\/\//, '')) + '</span></button>';
-                }).join('');
+                html = '<h3>' + T.escapeHtml(T.t('found')) + '</h3>' + scan.servers.map(serverButton).join('');
             } else {
                 html = '<div class="fieldDescription">' + T.escapeHtml(T.t(scan.finished ? 'none' : 'searching')) + '</div>';
             }
 
-            box.innerHTML = html + '<br />';
+            html += '<br />';
+
+            if (box.tizenHtml === html) {
+                return true;
+            }
+
+            var shown = box.querySelectorAll('.tizenFoundServer');
+            var isPrefix = shown.length > 0 && shown.length < scan.servers.length;
+
+            for (var i = 0; isPrefix && i < shown.length; i++) {
+                isPrefix = shown[i].getAttribute('data-address') === scan.servers[i].Address;
+            }
+
+            if (isPrefix) {
+                var end = box.lastChild;
+                scan.servers.slice(shown.length).forEach(function (server) {
+                    end.insertAdjacentHTML('beforebegin', serverButton(server));
+                });
+            } else {
+                var focused = document.activeElement;
+                var address = focused && box.contains(focused) && focused.closest
+                    ? (focused.closest('.tizenFoundServer') || focused).getAttribute('data-address')
+                    : null;
+
+                box.innerHTML = html;
+
+                if (address) {
+                    var buttons = box.querySelectorAll('.tizenFoundServer');
+                    for (var j = 0; j < buttons.length; j++) {
+                        if (buttons[j].getAttribute('data-address') === address) {
+                            buttons[j].focus();
+                        }
+                    }
+                }
+            }
+
+            box.tizenHtml = html;
             return true;
         }
 

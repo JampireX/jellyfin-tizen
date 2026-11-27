@@ -1,7 +1,7 @@
 /*
  * Remote control keys.
  *
- * Media keys are registered for the whole app. During video playback:
+ * Media keys are registered for the whole app. During video playback (on the player page):
  *   red - next subtitle track, green - next audio track, yellow - playback info, blue - aspect ratio,
  *   0-9 - jump to 0-90 %, Channel up/down - next/previous item (episode).
  */
@@ -124,8 +124,19 @@
 
     window.addEventListener('viewshow', updateKeys);
 
-    // jellyfin-web doesn't recognize the 'MediaPause' key of Tizen. Forward it as a 'Pause' key.
+    // jellyfin-web doesn't recognize the 'MediaPause' key of Tizen. It's given to the inputManager as the 'pause'
+    // command. Before the Jellyfin Web modules are known, it's forwarded as a 'Pause' key, which works on Chromium 48+
+    // only (no KeyboardEvent.code in older versions).
     function forwardMediaPause(e) {
+        var web = T.web;
+
+        if (web && web.inputManager && typeof web.inputManager.handleCommand === 'function') {
+            T.tryCall('pause command', function () {
+                web.inputManager.handleCommand('pause');
+            });
+            return true;
+        }
+
         var pauseEvent = T.tryCall('KeyboardEvent', function () {
             return new KeyboardEvent('keydown', {
                 key: 'Pause',
@@ -143,9 +154,14 @@
         return true;
     }
 
+    // The video player page (not a theme video playing on a details page)
+    function isVideoPage() {
+        return /^#!?\/video(?:[?/]|$)/.test(location.hash);
+    }
+
     function isPlayingVideo() {
         var web = T.web;
-        return !!(web && web.playbackManager && T.tryCall('isPlayingVideo', function () {
+        return isVideoPage() && !!(web && web.playbackManager && T.tryCall('isPlayingVideo', function () {
             return web.playbackManager.isPlayingVideo();
         }, false));
     }

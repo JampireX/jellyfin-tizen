@@ -20,12 +20,16 @@
     }
 
     function getDeviceId() {
-        // Use variable '_deviceId2' to mimic jellyfin-web
-        var deviceId = localStorage.getItem('_deviceId2');
+        // Use variable '_deviceId2' to mimic jellyfin-web. Without storage the id lives until the app is closed.
+        var deviceId = T.tryCall('localStorage', function () {
+            return localStorage.getItem('_deviceId2');
+        }, null);
 
         if (!deviceId) {
             deviceId = generateDeviceId();
-            localStorage.setItem('_deviceId2', deviceId);
+            T.tryCall('localStorage', function () {
+                localStorage.setItem('_deviceId2', deviceId);
+            });
         }
 
         return deviceId;

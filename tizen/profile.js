@@ -8,6 +8,10 @@
  *
  * The profile of the AVPlay player (avplay.js) adds formats the native player supports and Jellyfin Web leaves out for
  * the HTML5 player of Tizen (FLAC), and asks the server for subtitles as text (they are drawn over the video).
+ *
+ * Audio: Jellyfin Web already lets the TV play AC3/E-AC3 (also Dolby Atmos in E-AC3) with up to 6 channels or as many
+ * as the TV reports. It turns DTS off for every Tizen 4+ TV (2018-2022 models have no DTS); 2023+ TVs (Tizen 7+) that
+ * report DTS get it back.
  */
 (function (T) {
     'use strict';
@@ -26,6 +30,28 @@
     };
 
     var IMAGE_SUBTITLES = ['pgssub', 'pgs', 'dvdsub', 'dvbsub', 'vobsub', 'sub', 'xsub'];
+
+    // Samsung TVs got DTS back with the 2023 models (Tizen 7)
+    var DTS_TIZEN_VERSION = 7;
+
+    // A setting of Jellyfin Web (scripts/settings/appSettings.js), or undefined before the web modules are known
+    function appSetting(name) {
+        var appSettings = T.web && T.web.appSettings;
+
+        if (!appSettings) {
+            return undefined;
+        }
+
+        if (typeof appSettings[name] === 'function') {
+            return T.tryCall('appSettings.' + name, function () {
+                return appSettings[name]();
+            });
+        }
+
+        return typeof appSettings.get === 'function' ? T.tryCall('appSettings.get', function () {
+            return appSettings.get(name);
+        }) : undefined;
+    }
 
     var probe = null;
 
@@ -118,7 +144,8 @@
         });
     }
 
-    // Largest video the decoder handles: 8K and 4K panels decode their resolution, others at least 1080p
+    // Largest video the decoder handles: 8K and 4K panels decode their resolution (and the wider DCI frames, e.g.
+    // 4096x2160 on a 3840x2160 panel), others at least 1080p
     function maxVideoSize() {
         var screen = T.device.screen();
 
@@ -133,7 +160,7 @@
             return { width: 1920, height: 1080 };
         }
 
-        return { width: width, height: height };
+        return { width: Math.max(width, height * 2048 / 1080), height: height };
     }
 
     T.profile = {
@@ -158,6 +185,12 @@
             if (T.device.supportsHdr() === false) {
                 options.supportsHdr10 = false;
                 options.supportsHlg = false;
+            }
+
+            // jellyfin-web turns DTS off on all Tizen 4+ TVs: 2023+ TVs that report it play it
+            var result = runProbe();
+            if (T.tizenVersion >= DTS_TIZEN_VERSION && result.trusted && result.results.dts) {
+                options.supportsDts = true;
             }
 
             return options;
@@ -196,24 +229,30 @@
                 // The native player plays FLAC, unlike the HTML5 player of Tizen
                 addAudioCodec(profile, 'flac', ['mkv', 'mp4', 'm4v', 'webm']);
 
-                (profile.DirectPlayProfiles || []).forEach(function (p) {
-                    if (p.Type === 'Audio' && p.Container && splitList(p.Container).indexOf('flac') === -1 && splitList(p.Container).indexOf('mp3') !== -1) {
-                        p.Container += ',flac';
-                    }
-                });
+                // Music: unless the user asked to always remux FLAC (Jellyfin Web then adds a transcoding profile)
+                if (appSetting('alwaysRemuxFlac') !== true) {
+                    (profile.DirectPlayProfiles || []).forEach(function (p) {
+                        if (p.Type === 'Audio' && p.Container && splitList(p.Container).indexOf('flac') === -1 && splitList(p.Container).indexOf('mp3') !== -1) {
+                            p.Container += ',flac';
+                        }
+                    });
 
-                if (!(profile.DirectPlayProfiles || []).some(function (p) {
-                    return p.Type === 'Audio' && splitList(p.Container).indexOf('flac') !== -1;
-                })) {
-                    profile.DirectPlayProfiles.push({ Container: 'flac', Type: 'Audio' });
+                    if (!(profile.DirectPlayProfiles || []).some(function (p) {
+                        return p.Type === 'Audio' && splitList(p.Container).indexOf('flac') !== -1;
+                    })) {
+                        profile.DirectPlayProfiles.push({ Container: 'flac', Type: 'Audio' });
+                    }
                 }
 
                 // Subtitles are drawn from text: image subtitles are burnt in by the server
+                var burnInAll = appSetting('subtitleburnin') === 'all' || !(profile.SubtitleProfiles || []).length;
+
                 profile.SubtitleProfiles = (profile.SubtitleProfiles || []).filter(function (p) {
                     return p.Method !== 'External' || IMAGE_SUBTITLES.indexOf(String(p.Format).toLowerCase()) === -1;
                 });
 
-                if (!profile.SubtitleProfiles.some(function (p) {
+                // "Burn in subtitles: All" leaves the list empty: keep it so
+                if (!burnInAll && !profile.SubtitleProfiles.some(function (p) {
                     return p.Format === 'vtt' && p.Method === 'External';
                 })) {
                     profile.SubtitleProfiles.push({ Format: 'vtt', Method: 'External' });

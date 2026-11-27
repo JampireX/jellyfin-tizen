@@ -22,8 +22,23 @@
 
     var PLAYER_PLUGIN = 'TizenAvplayPlayer';
 
+    var lastMediaSession = null;
+
     function postMessage() {
         console.log.apply(console, arguments);
+    }
+
+    // Frequent calls (the app info is asked for every request, supports() many times per page) are logged once per
+    // distinct answer, so that they don't push the useful lines out of the log
+    var logged = {};
+
+    function postOnce(name, value) {
+        var key = name + '\n' + value;
+
+        if (!logged[key]) {
+            logged[key] = true;
+            console.log(name + ': ' + value);
+        }
     }
 
     // Plugin definition for Jellyfin Web's pluginManager: an async function returning the class
@@ -41,22 +56,22 @@
             },
 
             appName: function () {
-                postMessage('AppHost.appName', T.appInfo.appName);
+                postOnce('AppHost.appName', T.appInfo.appName);
                 return T.appInfo.appName;
             },
 
             appVersion: function () {
-                postMessage('AppHost.appVersion', T.appInfo.appVersion);
+                postOnce('AppHost.appVersion', T.appInfo.appVersion);
                 return T.appInfo.appVersion;
             },
 
             deviceId: function () {
-                postMessage('AppHost.deviceId', T.appInfo.deviceId);
+                postOnce('AppHost.deviceId', T.appInfo.deviceId);
                 return T.appInfo.deviceId;
             },
 
             deviceName: function () {
-                postMessage('AppHost.deviceName', T.appInfo.deviceName);
+                postOnce('AppHost.deviceName', T.appInfo.deviceName);
                 return T.appInfo.deviceName;
             },
 
@@ -68,7 +83,7 @@
             },
 
             getDefaultLayout: function () {
-                postMessage('AppHost.getDefaultLayout', 'tv');
+                postOnce('AppHost.getDefaultLayout', 'tv');
                 return 'tv';
             },
 
@@ -85,18 +100,15 @@
             },
 
             supports: function (command) {
-                var isSupported = !!command && SupportedFeatures.indexOf(command.toLowerCase()) != -1;
-                postMessage('AppHost.supports', {
-                    command: command,
-                    isSupported: isSupported
-                });
+                var isSupported = !!command && SupportedFeatures.indexOf(String(command).toLowerCase()) != -1;
+                postOnce('AppHost.supports(' + command + ')', isSupported);
                 return isSupported;
             }
         },
 
         findServers: function (timeoutMs) {
             postMessage('findServers', timeoutMs);
-            return T.discovery.find(timeoutMs);
+            return T.discovery.findNew(timeoutMs);
         },
 
         openClientSettings: function () {
@@ -105,7 +117,7 @@
         },
 
         downloadFile: function (url) {
-            postMessage('downloadFile', { url: url });
+            postMessage('downloadFile', url);
         },
 
         enableFullscreen: function () {
@@ -122,10 +134,7 @@
         },
 
         openUrl: function (url, target) {
-            postMessage('openUrl', {
-                url: url,
-                target: target
-            });
+            postMessage('openUrl', url, target);
 
             // Open in the system browser
             T.tryCall('openUrl', function () {
@@ -136,11 +145,19 @@
             });
         },
 
+        // Called on every change of the player state: logged when the item or the action changes
         updateMediaSession: function (mediaInfo) {
-            postMessage('updateMediaSession', { mediaInfo: mediaInfo });
+            var info = mediaInfo || {};
+            var key = info.itemId + ' ' + info.action + ' ' + !!info.isPaused;
+
+            if (key !== lastMediaSession) {
+                lastMediaSession = key;
+                postMessage('updateMediaSession', info.action, info.itemId, info.title, info.isPaused ? 'paused' : '');
+            }
         },
 
         hideMediaSession: function () {
+            lastMediaSession = null;
             postMessage('hideMediaSession');
         }
     };

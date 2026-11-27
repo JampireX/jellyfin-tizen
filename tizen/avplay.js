@@ -6,8 +6,10 @@
  * Auto (Tizen 9+), AVPlay or HTML5. Theme videos (not fullscreen) stay on the HTML5 player.
  *
  * The video is drawn by the TV on a plane below the web page: the page is transparent during playback. Subtitles are
- * drawn over it from text: the server delivers them as JSON (image subtitles are burnt in, see profile.js); subtitles
- * embedded in a direct-played file come from AVPlay (onsubtitlechange).
+ * drawn over it from text: the server delivers them as JSON, also those embedded in the file (the profile has no
+ * Embed subtitle profiles; image subtitles are burnt in, see profile.js).
+ *
+ * AVPlay accepts no other call while a seek runs: such calls wait for the end of the seek (_whenIdle).
  */
 (function (T) {
     'use strict';
@@ -25,6 +27,10 @@
         '.' + CONTAINER_CLASS + '{position:fixed;top:0;left:0;right:0;bottom:0;pointer-events:none;background:transparent}',
         '.' + CONTAINER_CLASS + '-onTop{z-index:1000;background:#000}',
         '.tizenAvplaySubtitles{position:absolute;left:5%;right:5%;bottom:8%;text-align:center}',
+        // The secondary subtitles (e.g. the original language) above the primary ones, like Jellyfin Web
+        '.tizenAvplaySubtitlesSecondary{display:inline-block;color:#fff;font-size:4.2vh;line-height:1.25;white-space:pre-line;',
+        'text-shadow:0 0 .2em #000,.05em .05em .1em #000;padding:0 .25em;margin-bottom:.4em}',
+        '.tizenAvplaySubtitlesSecondary:empty{display:none}',
         '.tizenAvplaySubtitlesText{display:inline-block;color:#fff;font-size:5vh;line-height:1.25;white-space:pre-line;',
         'text-shadow:0 0 .2em #000,.05em .05em .1em #000;padding:0 .25em}',
         '.tizenAvplaySubtitlesText:empty{display:none}',
@@ -77,7 +83,10 @@
 
         isActive: function () {
             return !!current && !!current._options;
-        }
+        },
+
+        // ms: a seek before the start (in IDLE) that never answers doesn't block the start, nor any seek the player
+        timeouts: { startSeek: 3000, seek: 10000 }
     };
 
     // Rectangle of the whole window, in the 1920-wide coordinates of setDisplayRect
@@ -96,7 +105,8 @@
             element.id = 'tizenAvplayObject';
             element.setAttribute('type', 'application/avplayer');
             element.setAttribute('style', 'position:fixed;left:0;top:0;width:100%;height:100%;pointer-events:none');
-            document.body.appendChild(element);
+            // First in the page: it must not cover the UI drawn over the video
+            document.body.insertBefore(element, document.body.firstChild);
         }
 
         return element;
@@ -143,6 +153,12 @@
         return 'MEDIA_DECODE_ERROR';
     }
 
+    function subtitleTrack() {
+        return { index: -1, events: null, cursor: 0, ticks: 0 };
+    }
+
+    var SUBTITLE_ELEMENTS = ['.tizenAvplaySubtitlesText', '.tizenAvplaySubtitlesSecondary'];
+
     function startError(error) {
         var name = String((error && (error.name || error.type || error)) || 'PLAYER_ERROR');
         var err = new Error('AVPlay: ' + name + (error && error.message ? ' ' + error.message : ''));
@@ -170,18 +186,21 @@
         this._paused = false;
         this._currentTime = 0;
         this._duration = null;
-        this._subtitleIndex = -1;
-        this._subtitleEvents = null;
-        this._subtitleEmbedded = false;
-        this._subtitleTimer = null;
+        // Primary and secondary subtitle tracks: Jellyfin stream index and the events from the server
+        this._subtitles = [subtitleTrack(), subtitleTrack()];
+        this._fetches = 0;
         this._subtitleOffset = 0;
         this._showSubtitleOffset = false;
         this._audioIndex = null;
         this._seeking = false;
         this._nextSeek = null;
         this._seekAfterStart = null;
+        this._afterSeek = [];
+        this._buffering = false;
         this._pending = null;
         this._suspended = false;
+        // The video page made the document transparent for this player (reset in destroy)
+        this._transparent = false;
 
         current = this;
     }
@@ -208,6 +227,56 @@
         }
     };
 
+    // Run `fn` (a method of the player) now, or after the running seek: AVPlay accepts no other call during a seek
+    P._whenIdle = function (fn) {
+        if (!this._seeking) {
+            fn.call(this);
+        } else if (this._afterSeek.indexOf(fn) === -1) {
+            this._afterSeek.push(fn);
+        }
+    };
+
+    P._flushAfterSeek = function () {
+        var self = this;
+        var queue = this._afterSeek;
+        this._afterSeek = [];
+
+        queue.forEach(function (fn) {
+            T.tryCall('avplay after seek', function () {
+                fn.call(self);
+            });
+        });
+    };
+
+    // Make AVPlay follow the paused state of the player
+    P._syncPause = function () {
+        var state = getState();
+        var paused = this._paused;
+
+        if (paused && state === 'PLAYING') {
+            T.tryCall('avplay.pause', function () {
+                avplay().pause();
+            });
+        } else if (!paused && (state === 'PAUSED' || state === 'READY')) {
+            T.tryCall('avplay.play', function () {
+                avplay().play();
+            });
+        }
+    };
+
+    // Loading indicator while AVPlay buffers a fullscreen video
+    P._setBuffering = function (buffering) {
+        if (this._buffering === buffering) {
+            return;
+        }
+
+        this._buffering = buffering;
+
+        if (this._isVideo && this._options && this._options.fullscreen) {
+            this._loading(buffering);
+        }
+    };
+
     P._container = function () {
         return document.querySelector('.' + CONTAINER_CLASS);
     };
@@ -220,7 +289,8 @@
         if (!container) {
             container = document.createElement('div');
             container.className = CONTAINER_CLASS;
-            container.innerHTML = '<div class="tizenAvplaySubtitles"><div class="tizenAvplaySubtitlesText"></div></div>';
+            container.innerHTML = '<div class="tizenAvplaySubtitles"><div><div class="tizenAvplaySubtitlesSecondary"></div></div>'
+                + '<div><div class="tizenAvplaySubtitlesText"></div></div></div>';
             document.body.insertBefore(container, document.body.firstChild);
         }
 
@@ -242,6 +312,8 @@
     P._closeAvplay = function () {
         this._seeking = false;
         this._nextSeek = null;
+        this._afterSeek = [];
+        this._buffering = false;
 
         if (T.avplay.isAvailable() && getState() !== 'NONE') {
             T.tryCall('avplay.stop', function () {
@@ -274,10 +346,17 @@
         return {
             onbufferingstart: function () {
                 console.debug('[AVPlay] buffering');
+                // While starting, the loading indicator is already shown
+                if (active() && self._started) {
+                    self._setBuffering(true);
+                }
             },
             onbufferingprogress: function () {},
             onbufferingcomplete: function () {
                 console.debug('[AVPlay] buffering complete');
+                if (active() && self._started) {
+                    self._setBuffering(false);
+                }
             },
             oncurrentplaytime: function (ms) {
                 if (active() && !self._seeking) {
@@ -304,11 +383,8 @@
             onerrormsg: function (type, message) {
                 console.error('[AVPlay] error ' + type + ': ' + message);
             },
-            onsubtitlechange: function (duration, text, type) {
-                if (active() && self._subtitleEmbedded && String(type) !== '1') {
-                    self._showEmbeddedSubtitle(text, parseInt(duration, 10) || 0);
-                }
-            },
+            // Subtitles are drawn by the player from the server's text (setSilentSubtitle)
+            onsubtitlechange: function () {},
             ondrmevent: function () {}
         };
     };
@@ -359,6 +435,8 @@
         var session = ++this._session;
         var mediaSource = options.mediaSource || {};
         var isVideo = (options.mediaType || (options.item && options.item.MediaType)) !== 'Audio';
+        // A new stream while paused plays: the UI is told with 'unpause' (like the media element's 'play' event)
+        var wasPaused = this._started && this._paused;
 
         // A new stream of the same item (seek in a transcode, other audio track): close the previous one
         this._closeAvplay();
@@ -376,7 +454,9 @@
         this._audioIndex = options.playMethod === 'Transcode' ? null : mediaSource.DefaultAudioStreamIndex;
 
         var subtitle = this._subtitleStream(mediaSource.DefaultSubtitleStreamIndex);
-        this._subtitleIndex = subtitle && subtitle.DeliveryMethod !== 'Encode' ? subtitle.Index : -1;
+        this._subtitles[0].index = subtitle && subtitle.DeliveryMethod !== 'Encode' ? subtitle.Index : -1;
+        // Checked when it's loaded: it must pair with the primary track
+        this._subtitles[1].index = mediaSource.DefaultSecondarySubtitleStreamIndex >= 0 ? mediaSource.DefaultSecondarySubtitleStreamIndex : -1;
 
         if (options.resetSubtitleOffset !== false) {
             this.resetSubtitleOffset();
@@ -386,6 +466,7 @@
 
         if (isVideo) {
             this._createContainer(options.fullscreen);
+            this._transparent = this._transparent || !!options.fullscreen;
         }
 
         if (options.fullscreen) {
@@ -413,10 +494,17 @@
                 return;
             }
 
+            var prepared = false;
+            var seekTimer = null;
+
             function prepare() {
-                if (session !== self._session) {
+                clearTimeout(seekTimer);
+
+                if (prepared || session !== self._session) {
                     return;
                 }
+
+                prepared = true;
 
                 try {
                     player.prepareAsync(function () {
@@ -429,13 +517,17 @@
                             if (duration > 0) {
                                 self._duration = duration;
                             }
-                            player.play();
+
+                            // Paused while loading: stay paused (READY) until unpause()
+                            if (!self._paused) {
+                                player.play();
+                            }
                         } catch (err) {
                             self._failStart(session, err);
                             return;
                         }
 
-                        self._onStarted(session);
+                        self._onStarted(session, wasPaused);
                     }, function (err) {
                         self._failStart(session, err);
                     });
@@ -444,20 +536,31 @@
                 }
             }
 
+            function seekLater(reason) {
+                if (session !== self._session || prepared) {
+                    return;
+                }
+
+                console.warn('[AVPlay] seek before start failed', reason);
+                // Unless the user seeked meanwhile
+                if (self._seekAfterStart === null) {
+                    self._seekAfterStart = start;
+                }
+                prepare();
+            }
+
             var start = self._currentTime;
 
             if (start > 0) {
-                // The start position is set before prepare; if the TV refuses, seek after the start
+                // The start position is set before prepare; if the TV refuses or doesn't answer, seek after the start
+                seekTimer = setTimeout(function () {
+                    seekLater('no answer');
+                }, T.avplay.timeouts.startSeek);
+
                 try {
-                    player.seekTo(start, prepare, function (err) {
-                        console.warn('[AVPlay] seek before start failed', err);
-                        self._seekAfterStart = start;
-                        prepare();
-                    });
+                    player.seekTo(start, prepare, seekLater);
                 } catch (err) {
-                    console.warn('[AVPlay] seek before start failed', err);
-                    self._seekAfterStart = start;
-                    prepare();
+                    seekLater(err);
                 }
             } else {
                 prepare();
@@ -490,7 +593,7 @@
         }
     };
 
-    P._onStarted = function (session) {
+    P._onStarted = function (session, wasPaused) {
         var self = this;
         var options = this._options;
         var pending = this._pending;
@@ -498,7 +601,7 @@
         this._pending = null;
         this._started = true;
         this._loading(false);
-        T.emit('avplay:state', 'playing');
+        T.emit('avplay:state', this._paused ? 'paused' : 'playing');
 
         if (pending) {
             pending.resolve();
@@ -514,11 +617,13 @@
                 container.classList.remove(CONTAINER_CLASS + '-onTop');
             }
 
-            if (self._seekAfterStart) {
-                self.currentTime(self._seekAfterStart);
+            if (self._seekAfterStart !== null) {
+                var position = self._seekAfterStart;
                 self._seekAfterStart = null;
+                self.currentTime(position);
             }
 
+            // After the seek, if any
             self._applySubtitles();
 
             if (self._audioIndex != null) {
@@ -534,7 +639,13 @@
             afterOsd();
         }
 
-        this._trigger('playing');
+        if (!this._paused) {
+            this._trigger('playing');
+
+            if (wasPaused) {
+                this._trigger('unpause');
+            }
+        }
     };
 
     P._onEnded = function () {
@@ -557,7 +668,9 @@
     };
 
     P.stop = function (destroyPlayer) {
+        var self = this;
         var stopInfo = this._options ? { src: this._src } : null;
+        var wasStarting = !!this._pending;
 
         this._resolvePending();
         this._release();
@@ -565,7 +678,14 @@
         this._src = null;
 
         if (stopInfo) {
-            this._trigger('stopped', [stopInfo]);
+            if (wasStarting) {
+                // After Jellyfin Web handled the resolved start: 'stopped' first would leave the item "playing"
+                setTimeout(function () {
+                    self._trigger('stopped', [stopInfo]);
+                }, 0);
+            } else {
+                this._trigger('stopped', [stopInfo]);
+            }
         }
 
         if (destroyPlayer) {
@@ -577,6 +697,20 @@
 
     P.destroy = function () {
         this._release();
+        this._options = null;
+        this._src = null;
+
+        // Jellyfin Web's video page makes the document transparent; its HTML5 player resets it in destroy()
+        if (this._transparent) {
+            this._transparent = false;
+            T.tryCall('setBackdropTransparency', function () {
+                if (window.Dashboard && window.Dashboard.setBackdropTransparency) {
+                    window.Dashboard.setBackdropTransparency('none');
+                } else if (T.web && T.web.appRouter && T.web.appRouter.setTransparency) {
+                    T.web.appRouter.setTransparency('none');
+                }
+            });
+        }
 
         var element = document.getElementById('tizenAvplayObject');
         if (element) {
@@ -596,9 +730,6 @@
     };
 
     P._seek = function (ms) {
-        var self = this;
-        var session = this._session;
-
         this._currentTime = ms;
 
         if (!this._started) {
@@ -612,13 +743,26 @@
             return;
         }
 
-        this._seeking = true;
+        this._runSeek(function (done, failed) {
+            avplay().seekTo(ms, done, failed);
+        });
+    };
+
+    // Run a seek call(done, failed); then the next seek target or the calls that waited for it
+    P._runSeek = function (call) {
+        var self = this;
+        var session = this._session;
+        var finished = false;
+        var timer;
 
         function done() {
-            if (session !== self._session) {
+            clearTimeout(timer);
+
+            if (finished || session !== self._session) {
                 return;
             }
 
+            finished = true;
             self._seeking = false;
 
             if (self._nextSeek !== null) {
@@ -628,19 +772,81 @@
                 return;
             }
 
+            self._flushAfterSeek();
             self._renderSubtitles();
             self._trigger('timeupdate');
         }
 
-        try {
-            avplay().seekTo(ms, done, function (err) {
-                console.warn('[AVPlay] seek failed', err);
-                done();
-            });
-        } catch (err) {
+        function failed(err) {
             console.warn('[AVPlay] seek failed', err);
             done();
         }
+
+        this._seeking = true;
+        // A seek without an answer must not block the player
+        timer = setTimeout(function () {
+            if (!finished) {
+                failed('no answer');
+            }
+        }, T.avplay.timeouts.seek);
+
+        try {
+            call(done, failed);
+        } catch (err) {
+            failed(err);
+        }
+    };
+
+    // Skip forward/back (remote, OSD): relative jumps of AVPlay. playbackManager calls these instead of seeking.
+    P.fastForward = function (ms) {
+        this._jump(Math.abs(ms || 0));
+    };
+
+    P.rewind = function (ms) {
+        this._jump(-Math.abs(ms || 0));
+    };
+
+    P._jump = function (delta) {
+        var self = this;
+
+        if (!this._options || !delta) {
+            return;
+        }
+
+        // A stream AVPlay can't seek in (progressive transcode): Jellyfin Web restarts it at the new position
+        if (!this.seekable() && !/\.m3u8/i.test(this._src || '')) {
+            var playbackManager = this._m.playbackManager;
+            if (playbackManager && playbackManager.seekRelative) {
+                playbackManager.seekRelative(delta * TICKS_PER_MS, this);
+            }
+            return;
+        }
+
+        var target = Math.max(0, this._currentTime + delta);
+
+        if (this._duration) {
+            target = Math.min(target, Math.max(0, this._duration - 1000));
+        }
+
+        var method = delta > 0 ? 'jumpForward' : 'jumpBackward';
+
+        // Clamped at the start or the end, during a seek, before the start, without jumps: an absolute seek
+        if (!this._started || this._seeking || target - this._currentTime !== delta || typeof avplay()[method] !== 'function') {
+            this._seek(target);
+            return;
+        }
+
+        this._currentTime = target;
+        this._runSeek(function (done, failed) {
+            avplay()[method](Math.abs(delta), done, function (err) {
+                console.warn('[AVPlay] ' + method + ' failed, seeking', err);
+                try {
+                    avplay().seekTo(self._currentTime, done, failed);
+                } catch (e) {
+                    failed(e);
+                }
+            });
+        });
     };
 
     P.duration = function () {
@@ -648,7 +854,17 @@
     };
 
     P.seekable = function () {
-        return !!this._options && this._options.playMethod !== 'Transcode' && !!this._duration;
+        if (!this._options || !this._duration) {
+            return false;
+        }
+
+        if (this._options.playMethod !== 'Transcode') {
+            return true;
+        }
+
+        // Music from the universal endpoint (always labelled Transcode): the server sends the file itself or HLS,
+        // both seekable (the audio transcoding profile of Tizen is HLS)
+        return !this._isVideo && /\/universal/i.test(this._src || '');
     };
 
     P.getBufferedRanges = function () {
@@ -662,27 +878,15 @@
     };
 
     P.pause = function () {
-        if (getState() === 'PLAYING') {
-            T.tryCall('avplay.pause', function () {
-                avplay().pause();
-            });
-        }
-
         this._paused = true;
+        this._whenIdle(this._syncPause);
         T.emit('avplay:state', 'paused');
         this._trigger('pause');
     };
 
     P.unpause = function () {
-        var state = getState();
-
-        if (state === 'PAUSED' || state === 'READY') {
-            T.tryCall('avplay.play', function () {
-                avplay().play();
-            });
-        }
-
         this._paused = false;
+        this._whenIdle(this._syncPause);
         T.emit('avplay:state', 'playing');
         this._trigger('unpause');
     };
@@ -706,30 +910,79 @@
     P.setAudioStreamIndex = function (index) {
         this._audioIndex = index;
 
-        if (!this._started || !this._options) {
-            return;
+        if (this._started && this._options) {
+            this._whenIdle(this._applyAudioTrack);
         }
+    };
 
-        var streams = streamsOfType(this._options.mediaSource, 'Audio', true);
+    // The AVPlay track of the Jellyfin audio stream _audioIndex: by order among the embedded streams; if AVPlay lists
+    // another number of tracks (it may leave out tracks it can't decode), by language
+    P._applyAudioTrack = function () {
+        var index = this._audioIndex;
+        var streams = streamsOfType(this._options && this._options.mediaSource, 'Audio', true);
+        var stream = null;
         var order = -1;
 
         for (var i = 0; i < streams.length; i++) {
             if (streams[i].Index === index) {
+                stream = streams[i];
                 order = i;
             }
         }
 
-        var tracks = avplayTracks('AUDIO');
-
-        if (order === -1 || tracks.length < 2 || !tracks[order]) {
+        if (!stream) {
+            if (index != null) {
+                console.warn('[AVPlay] audio stream ' + index + ' is not in the file (external?): not switched');
+            }
             return;
         }
 
-        console.log('[AVPlay] audio track ' + tracks[order].index);
+        var tracks = avplayTracks('AUDIO');
+
+        if (tracks.length < 2) {
+            return;
+        }
+
+        var track = tracks.length === streams.length ? tracks[order] : trackByLanguage(tracks, streams, stream) || tracks[order];
+
+        if (!track) {
+            return;
+        }
+
+        console.log('[AVPlay] audio track ' + track.index);
         T.tryCall('avplay.setSelectTrack', function () {
-            avplay().setSelectTrack('AUDIO', tracks[order].index);
+            avplay().setSelectTrack('AUDIO', track.index);
         });
     };
+
+    function trackLanguage(track) {
+        var info = T.tryCall('track info', function () {
+            return JSON.parse(track.extra_info || '{}');
+        }, {}) || {};
+
+        return String(info.language || info.track_lang || '').toLowerCase();
+    }
+
+    // The n-th track of the language of `stream`, where n is its rank among the streams of that language
+    function trackByLanguage(tracks, streams, stream) {
+        var language = String(stream.Language || '').toLowerCase();
+
+        if (!language) {
+            return null;
+        }
+
+        var rank = streams.filter(function (s) {
+            return String(s.Language || '').toLowerCase() === language;
+        }).indexOf(stream);
+
+        var matching = tracks.filter(function (t) {
+            var trackLang = trackLanguage(t);
+            // AVPlay may report 2-letter codes
+            return trackLang && (trackLang === language || language.indexOf(trackLang) === 0);
+        });
+
+        return matching[rank] || null;
+    }
 
     // Subtitles
 
@@ -749,12 +1002,8 @@
         return null;
     };
 
-    P._subtitleElement = function () {
-        return document.querySelector('.tizenAvplaySubtitlesText');
-    };
-
-    P._setSubtitleText = function (text) {
-        var element = this._subtitleElement();
+    P._setSubtitleText = function (text, slot) {
+        var element = document.querySelector(SUBTITLE_ELEMENTS[slot || 0]);
 
         if (element && element.textContent !== text) {
             element.textContent = text;
@@ -762,136 +1011,171 @@
     };
 
     P._clearSubtitles = function () {
-        this._subtitleEvents = null;
-        this._subtitleEmbedded = false;
-        clearTimeout(this._subtitleTimer);
-        this._setSubtitleText('');
+        for (var slot = 0; slot < this._subtitles.length; slot++) {
+            this._resetSubtitleTrack(slot);
+        }
     };
 
-    P._applySubtitles = function () {
-        var self = this;
-        var session = this._session;
-        var options = this._options;
+    P._resetSubtitleTrack = function (slot) {
+        var track = this._subtitles[slot];
+        track.events = null;
+        track.cursor = 0;
+        track.ticks = 0;
+        this._setSubtitleText('', slot);
+    };
 
-        this._clearSubtitles();
-
+    // AVPlay doesn't draw subtitles itself: they are drawn from the server's text
+    P._silenceAvplaySubtitles = function () {
         if (T.avplay.isAvailable() && this._started) {
             T.tryCall('avplay.setSilentSubtitle', function () {
                 avplay().setSilentSubtitle(true);
             });
         }
-
-        var stream = this._subtitleStream(this._subtitleIndex);
-
-        if (!stream || !options) {
-            return;
-        }
-
-        if (stream.DeliveryMethod === 'External') {
-            var playbackManager = this._m.playbackManager;
-            var url = playbackManager.getSubtitleUrl(stream, options.item.ServerId).replace('.vtt', '.js');
-
-            this.isFetching = true;
-            this._trigger('beginFetch');
-
-            var xhr = new XMLHttpRequest();
-            xhr.onload = xhr.onerror = function () {
-                self.isFetching = false;
-                self._trigger('endFetch');
-
-                if (session !== self._session || self._subtitleIndex !== stream.Index) {
-                    return;
-                }
-
-                var data = T.tryCall('subtitles', function () {
-                    return xhr.status === 200 ? JSON.parse(xhr.responseText) : null;
-                }, null);
-
-                if (data && data.TrackEvents) {
-                    console.log('[AVPlay] ' + data.TrackEvents.length + ' subtitle events');
-                    self._subtitleEvents = data.TrackEvents;
-                    self._renderSubtitles();
-                } else {
-                    console.warn('[AVPlay] subtitles failed: HTTP ' + xhr.status);
-                }
-            };
-            xhr.open('GET', url, true);
-            xhr.send();
-        } else if (stream.DeliveryMethod === 'Embed' && options.playMethod !== 'Transcode') {
-            var streams = streamsOfType(options.mediaSource, 'Subtitle', true);
-            var tracks = avplayTracks('TEXT');
-            var order = streams.indexOf(stream);
-
-            if (order !== -1 && tracks[order]) {
-                this._subtitleEmbedded = true;
-                T.tryCall('avplay subtitles', function () {
-                    avplay().setSelectTrack('TEXT', tracks[order].index);
-                    avplay().setSilentSubtitle(false);
-                });
-            }
-        }
     };
 
-    P._renderSubtitles = function () {
-        var events = this._subtitleEvents;
+    // Whether a subtitle stream can be one of a pair (Jellyfin Web: External text, not ASS/SSA)
+    P._pairable = function (stream) {
+        var playbackManager = this._m.playbackManager;
 
-        if (!events) {
+        if (!stream) {
+            return false;
+        }
+
+        if (playbackManager && playbackManager.trackHasSecondarySubtitleSupport) {
+            return !!playbackManager.trackHasSecondarySubtitleSupport(stream, this);
+        }
+
+        return stream.DeliveryMethod === 'External' && !/^(ass|ssa)$/i.test(stream.Codec || '');
+    };
+
+    // The stream of a subtitle track, or null if it isn't shown (the secondary one only with a primary it pairs with)
+    P._subtitleTrackStream = function (slot) {
+        var stream = this._subtitleStream(this._subtitles[slot].index);
+
+        if (slot === 1) {
+            var primary = this._subtitleStream(this._subtitles[0].index);
+
+            if (!stream || !primary || primary.Index === stream.Index || !this._pairable(primary) || !this._pairable(stream)) {
+                return null;
+            }
+        }
+
+        return stream && stream.DeliveryMethod === 'External' ? stream : null;
+    };
+
+    P._applySubtitles = function () {
+        this._whenIdle(this._silenceAvplaySubtitles);
+        this._loadSubtitles(0);
+        this._loadSubtitles(1);
+    };
+
+    // Fetch the events of a subtitle track as JSON from the server (like Jellyfin Web does for TVs)
+    P._loadSubtitles = function (slot) {
+        var self = this;
+        var session = this._session;
+        var options = this._options;
+        var track = this._subtitles[slot];
+
+        this._resetSubtitleTrack(slot);
+
+        var stream = options ? this._subtitleTrackStream(slot) : null;
+
+        if (!stream) {
             return;
         }
 
+        var playbackManager = this._m.playbackManager;
+        var url = playbackManager.getSubtitleUrl(stream, options.item.ServerId).replace('.vtt', '.js');
+
+        this._fetches++;
+        this.isFetching = true;
+        this._trigger('beginFetch');
+
+        var xhr = new XMLHttpRequest();
+        xhr.onload = xhr.onerror = function () {
+            self._fetches = Math.max(0, self._fetches - 1);
+            self.isFetching = self._fetches > 0;
+            self._trigger('endFetch');
+
+            if (session !== self._session || track.index !== stream.Index) {
+                return;
+            }
+
+            var data = T.tryCall('subtitles', function () {
+                return xhr.status === 200 ? JSON.parse(xhr.responseText) : null;
+            }, null);
+
+            if (data && data.TrackEvents) {
+                console.log('[AVPlay] ' + data.TrackEvents.length + ' subtitle events' + (slot ? ' (secondary)' : ''));
+                track.events = data.TrackEvents.slice().sort(function (a, b) {
+                    return a.StartPositionTicks - b.StartPositionTicks;
+                });
+                track.cursor = 0;
+                track.ticks = 0;
+                self._renderSubtitles();
+            } else {
+                console.warn('[AVPlay] subtitles failed: HTTP ' + xhr.status);
+            }
+        };
+        xhr.open('GET', url, true);
+        xhr.send();
+    };
+
+    // Draw the subtitle events at the current time. Events are sorted by start and every event before the cursor has
+    // ended, so a time update costs a few comparisons; going back in time (seek, offset) scans again from the start
+    P._renderSubtitles = function () {
         // A positive offset shows subtitles earlier (like Jellyfin Web)
         var offsetTicks = (this._options && this._options.transcodingOffsetTicks) || 0;
         var ticks = this._currentTime * TICKS_PER_MS + offsetTicks + this._subtitleOffset * 1000 * TICKS_PER_MS;
-        var text = '';
 
-        for (var i = 0; i < events.length; i++) {
-            if (events[i].StartPositionTicks <= ticks && events[i].EndPositionTicks >= ticks) {
-                text = normalizeText(events[i].Text);
-                break;
+        for (var slot = 0; slot < this._subtitles.length; slot++) {
+            var track = this._subtitles[slot];
+            var events = track.events;
+
+            if (!events) {
+                continue;
             }
-        }
 
-        this._setSubtitleText(text);
-    };
+            var i = ticks < track.ticks ? 0 : track.cursor;
 
-    P._showEmbeddedSubtitle = function (text, duration) {
-        var self = this;
+            while (i < events.length && events[i].EndPositionTicks < ticks) {
+                i++;
+            }
 
-        clearTimeout(this._subtitleTimer);
-        this._setSubtitleText(normalizeText(text));
+            track.cursor = i;
+            track.ticks = ticks;
 
-        if (duration > 0) {
-            this._subtitleTimer = setTimeout(function () {
-                self._setSubtitleText('');
-            }, duration);
+            // The first event that hasn't ended: shown if it has started
+            var event = events[i];
+            this._setSubtitleText(event && event.StartPositionTicks <= ticks ? normalizeText(event.Text) : '', slot);
         }
     };
 
     P.setSubtitleStreamIndex = function (index) {
-        this._subtitleIndex = index == null ? -1 : index;
+        this._subtitles[0].index = index == null ? -1 : index;
 
         if (this._started) {
-            this._applySubtitles();
+            this._whenIdle(this._silenceAvplaySubtitles);
+            this._loadSubtitles(0);
+            // The secondary track depends on the primary one
+            this._loadSubtitles(1);
         }
     };
 
-    P.setSecondarySubtitleStreamIndex = function () {};
+    P.setSecondarySubtitleStreamIndex = function (index) {
+        this._subtitles[1].index = index == null ? -1 : index;
+
+        if (this._started) {
+            this._loadSubtitles(1);
+        }
+    };
 
     P.getSubtitleOffset = function () {
         return this._subtitleOffset;
     };
 
     P.setSubtitleOffset = function (offset) {
-        var self = this;
         this._subtitleOffset = parseFloat(offset) || 0;
-
-        if (this._subtitleEmbedded) {
-            T.tryCall('avplay.setSubtitlePosition', function () {
-                // AVPlay takes a delay: a positive offset of Jellyfin Web shows subtitles earlier
-                avplay().setSubtitlePosition(Math.round(-self._subtitleOffset * 1000));
-            });
-        }
-
         this._renderSubtitles();
     };
 
@@ -930,8 +1214,10 @@
         }
 
         if (this._options && this._isVideo) {
-            T.tryCall('avplay.setDisplayMethod', function () {
-                avplay().setDisplayMethod(DISPLAY_METHODS[value]);
+            this._whenIdle(function () {
+                T.tryCall('avplay.setDisplayMethod', function () {
+                    avplay().setDisplayMethod(DISPLAY_METHODS[value]);
+                });
             });
         }
     };
@@ -949,7 +1235,7 @@
     };
 
     P.supports = function (feature) {
-        return feature === 'SetAspectRatio';
+        return feature === 'SetAspectRatio' || feature === 'SecondarySubtitles';
     };
 
     P.setBrightness = function () {};
@@ -979,12 +1265,31 @@
         return false;
     };
 
-    // Volume: the TV's (the remote's volume keys work anyway)
+    // Volume: the TV's (the remote's volume keys work anyway). Jellyfin Web asks for it on every time update: after a
+    // refusal (no tv.audio privilege on some firmware) the TV isn't asked again, and each failure is logged once.
+
+    var audioControlRefused = false;
+    var audioControlWarned = {};
 
     function audiocontrol(method, arg) {
-        return T.tryCall('tvaudiocontrol.' + method, function () {
+        if (audioControlRefused || typeof tizen === 'undefined' || !tizen.tvaudiocontrol) {
+            return undefined;
+        }
+
+        try {
             return tizen.tvaudiocontrol[method](arg);
-        });
+        } catch (err) {
+            if (err && /Security/i.test(err.name || '')) {
+                audioControlRefused = true;
+            }
+
+            if (!audioControlWarned[method]) {
+                audioControlWarned[method] = true;
+                console.warn('[AVPlay] tvaudiocontrol.' + method + ' failed', err);
+            }
+
+            return undefined;
+        }
     }
 
     P.getVolume = function () {
@@ -1031,10 +1336,11 @@
                 return JSON.parse(track.extra_info || '{}');
             }, {});
 
+            // The values come from the file: the stats overlay inserts them as HTML
             if (track.type === 'VIDEO') {
-                stats.push({ label: 'Video', value: (info.fourCC || '') + ' ' + (info.Width || '?') + 'x' + (info.Height || '?') });
+                stats.push({ label: 'Video', value: T.escapeHtml((info.fourCC || '') + ' ' + (info.Width || '?') + 'x' + (info.Height || '?')) });
             } else {
-                stats.push({ label: 'Audio ' + track.index, value: (info.fourCC || '') + ' ' + (info.channels || '?') + 'ch ' + (info.language || '') });
+                stats.push({ label: 'Audio ' + track.index, value: T.escapeHtml((info.fourCC || '') + ' ' + (info.channels || '?') + 'ch ' + (info.language || '')) });
             }
         });
 
@@ -1043,29 +1349,34 @@
 
     // Multitasking: AVPlay is suspended while the app is hidden
 
+    function suspend() {
+        this._suspended = !!T.tryCall('avplay.suspend', function () {
+            avplay().suspend();
+            return true;
+        }, false);
+    }
+
+    function restore() {
+        if (this._suspended) {
+            this._suspended = false;
+            T.tryCall('avplay.restore', function () {
+                avplay().restore();
+            });
+            // Stay paused until the user resumes
+            this._syncPause();
+        }
+    }
+
     T.on('apphidden', function () {
         if (current && current._started && current._options) {
             current.pause();
-            current._suspended = !!T.tryCall('avplay.suspend', function () {
-                avplay().suspend();
-                return true;
-            }, false);
+            current._whenIdle(suspend);
         }
     });
 
     T.on('appvisible', function () {
-        if (current && current._suspended) {
-            current._suspended = false;
-            T.tryCall('avplay.restore', function () {
-                avplay().restore();
-            });
-
-            // Stay paused until the user resumes
-            if (getState() === 'PLAYING') {
-                T.tryCall('avplay.pause', function () {
-                    avplay().pause();
-                });
-            }
+        if (current) {
+            current._whenIdle(restore);
         }
     });
 

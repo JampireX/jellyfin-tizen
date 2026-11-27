@@ -3,10 +3,24 @@
 import assert from 'node:assert';
 import { test } from 'node:test';
 
-import { makeEnv, plain, SOURCES } from './helpers/tv.js';
+import { makeEnv, makeMedia, makeWeb, plain, sleep, SOURCES, stopLikeJellyfin } from './helpers/tv.js';
+
+const TIZEN3_UA = 'Mozilla/5.0 (SMART-TV; Linux; Tizen 3.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/3.0 TV Safari/538.1';
 
 // Root discovery probes of HTTP port 8096
-const httpProbes = log => log.requests.filter(u => /^http:\/\/[\d.]+:8096\/System\/Info\/Public$/.test(u));
+const isHttpProbe = u => /^http:\/\/[\d.]+:8096\/System\/Info\/Public$/.test(u);
+const httpProbes = log => log.requests.filter(isHttpProbe);
+const hostOf = u => new URL(u).hostname;
+const lastByte = host => +host.split('.')[3];
+
+// An environment for a discovery test: missing hosts time out after `probeTimeout` ms instead of 1.5 s, so that whole
+// subnets are scanned quickly. NOTE: jsdom fires `load` by itself, which starts a scan on the first start: with a
+// network and the real timeout, close the window at the end of the test (w.close()).
+function scanEnv(opts, probeTimeout = 20) {
+    const env = makeEnv(opts);
+    env.T.discovery.probeTimeout = probeTimeout;
+    return env;
+}
 
 test('init resolves and reports PANEL resolution', async () => {
     const { w } = makeEnv();
@@ -73,6 +87,31 @@ test('feature flags', () => {
     assert.ok(!s('targetblank') && !s('externallinkdisplay') && !s('otherapppromotions') && !s(undefined));
 });
 
+test('log: frequent NativeShell calls are logged once per answer, without their objects', () => {
+    const { w, T } = makeEnv();
+    const shell = w.NativeShell;
+    for (let i = 0; i < 50; i++) {
+        shell.AppHost.supports('exit');
+        shell.AppHost.supports('targetblank');
+        shell.AppHost.deviceId();
+        shell.AppHost.appVersion();
+        shell.AppHost.getDefaultLayout();
+        shell.updateMediaSession({ action: 'timeupdate', itemId: 'item1', title: 'Film', isPaused: false, imageUrl: 'http://x' });
+    }
+    shell.updateMediaSession({ action: 'timeupdate', itemId: 'item1', title: 'Film', isPaused: true });
+
+    const lines = T.logs.lines().filter(l => /AppHost|MediaSession/.test(l));
+    assert.deepStrictEqual(plain(lines.map(l => l.replace(/^\S+ \[LOG\] /, '').replace(T.appInfo.deviceId, 'ID'))), [
+        'AppHost.supports(exit): true',
+        'AppHost.supports(targetblank): false',
+        'AppHost.deviceId: ID',
+        'AppHost.appVersion: 12.4.700',
+        'AppHost.getDefaultLayout: tv',
+        'updateMediaSession timeupdate item1 Film ',
+        'updateMediaSession timeupdate item1 Film paused'
+    ]);
+});
+
 test('keys: batch registration skips unsupported keys', () => {
     const { w, log } = makeEnv({ supportedKeys: ['MediaPlay', 'MediaPause', 'MediaStop', 'MediaPlayPause'] });
     w.dispatchEvent(new w.Event('load'));
@@ -99,7 +138,7 @@ test('keys: MediaPlayPause registered only on playback pages', () => {
     assert.deepStrictEqual(log.unregistered, ['MediaPlayPause']);
 });
 
-test('keys: MediaPause (keyCode 19) is forwarded as Pause', () => {
+test('keys: MediaPause (keyCode 19) is forwarded as Pause before the Jellyfin Web modules are known', () => {
     const { w } = makeEnv();
     const seen = [];
     w.addEventListener('keydown', e => seen.push(e.code || e.keyCode));
@@ -113,28 +152,61 @@ test('keys: MediaPause (keyCode 19) is forwarded as Pause', () => {
     assert.deepStrictEqual(seen, ['Pause', 'ArrowUp']);
 });
 
-function makeMedia(w, tag) {
-    const m = w.document.createElement(tag);
-    let paused = true;
-    Object.defineProperty(m, 'paused', { get: () => paused, configurable: true });
-    Object.defineProperty(m, 'ended', { get: () => false });
-    m.pause = () => { paused = true; m.dispatchEvent(new w.Event('pause')); };
-    m.__play = () => { paused = false; m.dispatchEvent(new w.Event('playing')); };
-    w.document.body.appendChild(m);
-    return m;
-}
-
-test('screensaver is disabled during playback and restored after', () => {
+test('screensaver is disabled during playback and restored after', async () => {
     const { w, log } = makeEnv();
     const v = makeMedia(w, 'video');
     const a = makeMedia(w, 'audio');
-    v.__play();
-    a.__play();
+    v.play();
+    a.play();
+    await sleep(5);
     assert.deepStrictEqual(log.screensaver, [0]);
     v.pause();
+    await sleep(5);
     assert.deepStrictEqual(log.screensaver, [0]);
     a.pause();
+    await sleep(5);
     assert.deepStrictEqual(log.screensaver, [0, 1]);
+});
+
+test('screensaver: on again when Jellyfin Web stops a video (pause, source reset and removal at once)', async () => {
+    const { w, log, T } = makeEnv();
+    const v = makeMedia(w, 'video');
+    v.src = 'http://server:8096/Videos/1/stream.mp4';
+    v.play();
+    await sleep(5);
+    assert.deepStrictEqual(log.screensaver, [0]);
+    assert.strictEqual(T.playback.playingMedia().length, 1);
+
+    stopLikeJellyfin(v);
+    await sleep(5);
+    assert.deepStrictEqual(log.screensaver, [0, 1], 'the events came from the removed element');
+    assert.strictEqual(T.playback.playingMedia().length, 0, 'the element is not kept');
+});
+
+test('screensaver: elements that stopped without an event are dropped on playbackstop and by a timer', async () => {
+    const env = makeEnv();
+    const { w, log, T } = env;
+    T.playback.checkInterval = 20;
+    const { web } = await makeWeb(env);
+    const silence = m => { m.dispatchEvent = () => true; };
+
+    const a = makeMedia(w, 'audio');
+    a.play();
+    await sleep(5);
+    silence(a);
+    a.pause();
+    web.events.trigger(web.playbackManager, 'playbackstop', [{}]);
+    assert.deepStrictEqual(log.screensaver, [0, 1], 'checked on playbackstop');
+
+    const v = makeMedia(w, 'video');
+    v.play();
+    await sleep(5);
+    assert.deepStrictEqual(log.screensaver, [0, 1, 0]);
+    silence(v);
+    v.remove();
+    await sleep(60);
+    assert.deepStrictEqual(log.screensaver, [0, 1, 0, 1], 'an element outside the document is dropped by the timer');
+    assert.strictEqual(T.playback.playingMedia().length, 0);
 });
 
 function visibility(w) {
@@ -159,7 +231,7 @@ function itemsContainer(w, visible = true) {
     return list;
 }
 
-test('lifecycle: pause on hide; after 15 min refresh the page in place, after 6 h reload', () => {
+test('lifecycle: pause on hide; after 15 min refresh the page in place, after 6 h reload', async () => {
     const { w, log } = makeEnv();
     const v = visibility(w);
     const refreshNeeded = [];
@@ -169,7 +241,8 @@ test('lifecycle: pause on hide; after 15 min refresh the page in place, after 6 
 
     const a = makeMedia(w, 'audio');
     a.setAttribute('src', 'http://server/audio');
-    a.__play();
+    a.play();
+    await sleep(5);
 
     v.hide();
     assert.strictEqual(a.paused, true, 'media paused on hide');
@@ -195,11 +268,16 @@ test('lifecycle: pause on hide; after 15 min refresh the page in place, after 6 
     assert.strictEqual(shown.refreshes, 1);
 });
 
+// Jellyfin Web on TVs loads fonts.sized.scss: html is 27px at heights from 1000px (the 125% rule of fonts.scss isn't
+// loaded). The UI is scaled from 27px.
 test('UI scale: no-op at 1080p, scaled above (8K with fullscreen), portrait-safe', () => {
     let { w } = makeEnv();
     assert.strictEqual(w.document.querySelectorAll('#tizenUiScale').length, 0);
     ({ w } = makeEnv({ innerWidth: 3840, innerHeight: 2160 }));
-    assert.strictEqual(w.document.querySelector('#tizenUiScale').textContent, 'html.layout-tv{font-size:250.00%}');
+    assert.strictEqual(w.document.querySelector('#tizenUiScale').textContent, 'html.layout-tv{font-size:54.00px}', '2 x 27px');
+    ({ w } = makeEnv({ innerWidth: 2112, innerHeight: 1188 }));
+    assert.strictEqual(w.document.querySelector('#tizenUiScale').textContent, 'html.layout-tv{font-size:29.70px}',
+        'a small scale makes the UI bigger, not smaller than at 1080p');
     ({ w } = makeEnv({ innerWidth: 2560, innerHeight: 1080 }));
     assert.strictEqual(w.document.querySelectorAll('#tizenUiScale').length, 0, '21:9 not scaled');
     ({ w } = makeEnv({ innerWidth: 1080, innerHeight: 1920 }));
@@ -292,17 +370,34 @@ test('keys: unsupported MediaPlayPause is never registered', () => {
     assert.ok(!log.registered.includes('MediaPlayPause'));
 });
 
-test('screensaver: emptied/ended media re-enables it, missing appcommon is ignored', () => {
+test('screensaver: emptied/ended/error media re-enables it, missing appcommon is ignored', async () => {
     const { w, log } = makeEnv();
     const v = makeMedia(w, 'video');
-    v.__play();
+    v.src = 'http://server/1.mp4';
+    v.play();
+    await sleep(5);
     assert.deepStrictEqual(log.screensaver, [0]);
-    Object.defineProperty(v, 'paused', { get: () => true, configurable: true });
-    v.dispatchEvent(new w.Event('emptied'));
+    v.src = 'http://server/2.mp4'; // emptied
+    await sleep(5);
     assert.deepStrictEqual(log.screensaver, [0, 1]);
 
+    v.play();
+    await sleep(5);
+    v.end();
+    await sleep(5);
+    assert.deepStrictEqual(log.screensaver, [0, 1, 0, 1], 'ended');
+
+    v.play();
+    await sleep(5);
+    Object.defineProperty(v, 'error', { value: { code: 3 }, configurable: true }); // decode error: still not paused
+    v.dispatchEvent(new w.Event('error'));
+    assert.deepStrictEqual(log.screensaver, [0, 1, 0, 1, 0, 1], 'error');
+
     const env = makeEnv({ noAppcommon: true });
-    assert.doesNotThrow(() => makeMedia(env.w, 'audio').__play());
+    assert.doesNotThrow(() => makeMedia(env.w, 'audio').play());
+    await sleep(5);
+    assert.strictEqual(env.T.playback.isPlaying(), true);
+    env.w.close(); // stop the check timer of the playing element
 });
 
 test('lifecycle: no reload on the video page even after a long hide', () => {
@@ -326,7 +421,7 @@ test('UI scale follows window resizes', () => {
     Object.defineProperty(w, 'innerWidth', { value: 7680, configurable: true });
     Object.defineProperty(w, 'innerHeight', { value: 4320, configurable: true });
     w.dispatchEvent(new w.Event('resize'));
-    assert.strictEqual(w.document.querySelector('#tizenUiScale').textContent, 'html.layout-tv{font-size:500.00%}');
+    assert.strictEqual(w.document.querySelector('#tizenUiScale').textContent, 'html.layout-tv{font-size:108.00px}');
 
     Object.defineProperty(w, 'innerWidth', { value: 1920, configurable: true });
     Object.defineProperty(w, 'innerHeight', { value: 1080, configurable: true });
@@ -336,12 +431,13 @@ test('UI scale follows window resizes', () => {
 
 // Server discovery
 
-
 const JELLYFIN = (id, name) => ({ Id: id, ServerName: name, ProductName: 'Jellyfin Server', Version: '12.4.0', LocalAddress: 'http://172.17.0.2:8096' });
+const NET = { ip: '192.168.2.150', mask: '255.255.255.0' };
+const credentials = servers => JSON.stringify({ Servers: servers });
 
 test('findServers probes the /24 subnet of the TV and returns Jellyfin servers at the probed address', async () => {
-    const { w, log } = makeEnv({
-        network: { ip: '192.168.2.150', mask: '255.255.255.0' },
+    const { w, log } = scanEnv({
+        network: NET,
         servers: {
             '192.168.2.10': JELLYFIN('srv1', 'NAS'),
             '192.168.2.20': { body: { Id: 'x', ProductName: 'Emby Server' } },
@@ -358,7 +454,14 @@ test('findServers probes the /24 subnet of the TV and returns Jellyfin servers a
     assert.strictEqual(httpProbes(log).length, 253, '.1 to .254 without the TV');
     assert.ok(httpProbes(log).every(u => u.startsWith('http://192.168.2.')));
     assert.ok(!log.requests.some(u => u.includes('192.168.2.150')), 'not the TV itself');
-    assert.ok(log.maxInFlight <= 128, `at most 128 probes at once (${log.maxInFlight})`);
+    assert.strictEqual(log.maxInFlight, 32, `at most 32 probes at once (${log.maxInFlight})`);
+});
+
+test('findServers: 16 probes at once on Tizen < 5', async () => {
+    const { w, log } = scanEnv({ userAgent: TIZEN3_UA, network: NET });
+    await w.NativeShell.findServers(5000);
+    assert.strictEqual(httpProbes(log).length, 253);
+    assert.strictEqual(log.maxInFlight, 16);
 });
 
 test('findServers: subnet limits', async () => {
@@ -367,17 +470,58 @@ test('findServers: subnet limits', async () => {
         ['255.255.0.0', 253, '10.0.0.1', '10.0.0.254'], // bigger than /24: only the /24
         ['', 253, '10.0.0.1', '10.0.0.254'] // unknown mask
     ]) {
-        const { w, log } = makeEnv({ network: { ip: '10.0.0.150', mask } });
+        const { w, log } = scanEnv({ network: { ip: '10.0.0.150', mask } });
         await w.NativeShell.findServers(5000);
-        const hosts = httpProbes(log).map(u => new URL(u).hostname);
+        const hosts = httpProbes(log).map(hostOf).sort((a, b) => lastByte(a) - lastByte(b));
         assert.strictEqual(hosts.length, count, mask);
+        assert.strictEqual(new Set(hosts).size, count, mask + ': each host once');
         assert.strictEqual(hosts[0], first, mask);
         assert.strictEqual(hosts.at(-1), last, mask);
     }
 });
 
+test('findServers: known addresses first, then .1, .254 and the TV\'s neighbours, then spread over the subnet; HTTPS after HTTP', async () => {
+    const { w, log } = scanEnv({
+        network: NET,
+        localStorage: { 'tizen-discoveryAddresses': JSON.stringify(['http://192.168.2.77:8096/jf']) }
+    });
+    await w.NativeShell.findServers(5000);
+
+    assert.strictEqual(log.requests[0], 'http://192.168.2.77:8096/jf/System/Info/Public', 'a server found before');
+
+    const hosts = httpProbes(log).map(hostOf).map(lastByte);
+    assert.deepStrictEqual(hosts.slice(0, 10), [1, 254, 149, 151, 148, 152, 147, 153, 146, 154]);
+
+    // The first round of probes (32 at once) covers the whole subnet, not just .1 to .32
+    const firstRound = hosts.slice(10, 32);
+    for (const [from, to] of [[0, 63], [64, 127], [128, 191], [192, 255]]) {
+        assert.ok(firstRound.filter(h => h >= from && h <= to).length >= 4, `hosts in .${from}-.${to}: ${firstRound}`);
+    }
+
+    const lastHttp = log.requests.findLastIndex(isHttpProbe);
+    const firstHttps = log.requests.findIndex(u => u.startsWith('https://'));
+    assert.ok(firstHttps > lastHttp, 'HTTPS (8920) after HTTP (8096)');
+});
+
+test('findServers: a server above .128 is found within Jellyfin\'s 1 s, although missing hosts take the full 1.5 s', async () => {
+    const { w, log } = makeEnv({ network: NET, servers: { '192.168.2.200': JELLYFIN('far', 'Far') } });
+
+    const t0 = Date.now();
+    const servers = await w.NativeShell.findServers(1000);
+    const dt = Date.now() - t0;
+    assert.deepStrictEqual(plain(servers.map(s => s.Id)), ['far']);
+    assert.ok(dt >= 950 && dt < 1400, 'took ' + dt);
+    assert.ok(!log.timeline.some(e => e.result === 'timeout'), 'no probe timed out yet');
+
+    await sleep(700);
+    const timedOut = log.timeline.filter(e => e.result === 'timeout');
+    assert.ok(timedOut.length >= 31, 'the first round timed out: ' + timedOut.length);
+    assert.ok(timedOut.every(e => e.end - e.start >= 1450), 'after the probe timeout of 1.5 s');
+    w.close(); // stop the scan
+});
+
 test('findServers falls back to SystemInfo when the Network API is not available', async () => {
-    const { w, log } = makeEnv({
+    const { w, log } = scanEnv({
         network: { throws: true },
         getPropertyValue: (prop, ok, err) => {
             if (prop === 'ETHERNET_NETWORK') return err(new Error('NotSupportedError'));
@@ -400,10 +544,10 @@ test('findServers without a network returns nothing and probes nothing', async (
 
 test('findServers returns what was found by the timeout, the scan goes on and is reused', async () => {
     const { w, log } = makeEnv({
-        network: { ip: '192.168.2.150', mask: '255.255.255.0' },
+        network: NET,
         servers: {
-            '192.168.2.10': JELLYFIN('fast', 'Fast'),
-            '192.168.2.11': { ...JELLYFIN('slow', 'Slow'), delay: 600 }
+            '192.168.2.1': JELLYFIN('fast', 'Fast'),
+            '192.168.2.254': { ...JELLYFIN('slow', 'Slow'), delay: 600 }
         }
     });
 
@@ -412,22 +556,69 @@ test('findServers returns what was found by the timeout, the scan goes on and is
     assert.ok(Date.now() - t0 < 550, 'resolved by the timeout');
     assert.deepStrictEqual(plain(first.map(s => s.Id)), ['fast']);
 
-    const second = await w.NativeShell.findServers(5000);
+    const second = await w.NativeShell.findServers(1000);
+    assert.ok(Date.now() - t0 < 1300, '1 s after the start of the scan');
     assert.deepStrictEqual(plain(second.map(s => s.Id)).sort(), ['fast', 'slow']);
-    assert.strictEqual(httpProbes(log).length, 253, 'the same scan, not a new one');
+    assert.strictEqual(log.requests.filter(u => u === 'http://192.168.2.1:8096/System/Info/Public').length, 1, 'the same scan, not a new one');
+    w.close(); // stop the scan
 });
 
-test('the scan starts on load; a later findServers within the timeout window answers at once', async () => {
-    const { w, log } = makeEnv({ network: { ip: '192.168.2.150', mask: '255.255.255.0' }, servers: { '192.168.2.10': JELLYFIN('a', 'A') } });
+test('the scan starts on load on the first start; a later findServers answers at once', async () => {
+    const { w, log, T } = scanEnv({ network: NET, servers: { '192.168.2.10': JELLYFIN('a', 'A') } }, 10);
     w.dispatchEvent(new w.Event('load'));
-    await new Promise(r => setTimeout(r, 50));
+    await sleep(20);
+    assert.ok(log.requests.length > 0, 'started');
+    await T.discovery.get().done;
     const t0 = Date.now();
     const servers = await w.NativeShell.findServers(1000);
     assert.deepStrictEqual(plain(servers.map(s => s.Id)), ['a']);
     assert.ok(Date.now() - t0 < 100, 'no extra wait: the scan already finished');
 });
 
+test('with a saved server: no scan on start and findServers answers at once; the Select Server page searches', async () => {
+    const { w, log } = scanEnv({
+        network: NET,
+        localStorage: { jellyfin_credentials: credentials([{ Id: 'home', ManualAddress: 'https://jellyfin.example.com', AccessToken: 'token' }]) },
+        servers: { '192.168.2.10': JELLYFIN('new', 'New') }
+    });
+
+    w.dispatchEvent(new w.Event('load'));
+    const t0 = Date.now();
+    assert.deepStrictEqual(plain(await w.NativeShell.findServers(1000)), []);
+    assert.ok(Date.now() - t0 < 50, 'Jellyfin Web does not wait 1 s on every start');
+    await sleep(30);
+    assert.strictEqual(log.requests.length, 0, 'the network is not scanned');
+
+    w.location.hash = '#/selectserver';
+    const servers = await w.NativeShell.findServers(5000);
+    assert.deepStrictEqual(plain(servers.map(s => s.Id)), ['new']);
+    assert.strictEqual(httpProbes(log).length, 253);
+
+    w.location.hash = '#/home';
+    assert.deepStrictEqual(plain((await w.NativeShell.findServers(1000)).map(s => s.Id)), ['new'], 'recent results reused');
+    assert.strictEqual(httpProbes(log).length, 253, 'no new scan');
+});
+
+test('findServers leaves out saved servers: Jellyfin Web would switch them to the found (HTTP) address', async () => {
+    const { w, log, T } = scanEnv({
+        network: NET,
+        localStorage: { jellyfin_credentials: credentials([{ Id: 'home', LocalAddress: 'https://192.168.2.10:8920', AccessToken: 'token', LastConnectionMode: 0 }]) },
+        servers: {
+            '192.168.2.10': JELLYFIN('home', 'Home over HTTP'),
+            '192.168.2.66': JELLYFIN('home', 'Pretends to be Home'),
+            '192.168.2.20': JELLYFIN('new', 'New')
+        }
+    });
+    w.location.hash = '#/selectserver';
+
+    const servers = await w.NativeShell.findServers(5000);
+    assert.deepStrictEqual(plain(servers.map(s => s.Id)), ['new']);
+    assert.strictEqual(log.requests[0], 'https://192.168.2.10:8920/System/Info/Public', 'the saved address is probed first');
+    assert.deepStrictEqual(plain(T.discovery.get().servers.map(s => s.Id)).sort(), ['home', 'new'], 'still offered on the Add Server page');
+});
+
 function addServerPage(w) {
+    w.location.hash = '#/addserver';
     const page = w.document.createElement('div');
     page.innerHTML = '<form class="addServerForm"><h1>Connect</h1><div class="inputContainer"><input id="txtServerHost"></div>'
         + '<button type="submit" class="button-submit">Connect</button></form>';
@@ -439,9 +630,9 @@ function addServerPage(w) {
 }
 
 test('Add Server page: found servers are offered, a click connects to one', async () => {
-    const { w } = makeEnv({
-        network: { ip: '192.168.2.150', mask: '255.255.255.0' },
-        servers: { '192.168.2.10': JELLYFIN('a', 'NAS <b>"x"</b>'), '192.168.2.11': { ...JELLYFIN('b', 'Other'), delay: 30 } }
+    const { w } = scanEnv({
+        network: NET,
+        servers: { '192.168.2.10': JELLYFIN('a', 'NAS <b>"x"</b>'), '192.168.2.11': { ...JELLYFIN('b', 'Other'), delay: 10 } }
     });
     Object.defineProperty(w.navigator, 'language', { value: 'ru-RU', configurable: true });
 
@@ -462,16 +653,44 @@ test('Add Server page: found servers are offered, a click connects to one', asyn
     assert.deepStrictEqual(plain(submitted), ['http://192.168.2.11:8096']);
 });
 
+test('Add Server page: the focus stays on a found server when more are found and when the search ends', async () => {
+    const { w, T } = scanEnv({
+        network: NET,
+        // .128 is probed in the first round, .11 near the end
+        servers: { '192.168.2.128': JELLYFIN('a', 'A'), '192.168.2.11': JELLYFIN('b', 'B') }
+    });
+    const { page } = addServerPage(w);
+    const box = page.querySelector('.tizenFoundServers');
+
+    await sleep(30);
+    assert.strictEqual(box.querySelectorAll('.tizenFoundServer').length, 1);
+    const first = box.querySelector('.tizenFoundServer');
+    assert.strictEqual(first.getAttribute('data-address'), 'http://192.168.2.128:8096');
+    first.focus();
+
+    await T.discovery.get().done;
+    await sleep(5);
+    assert.strictEqual(box.querySelectorAll('.tizenFoundServer').length, 2, 'the second server is added');
+    assert.strictEqual(box.querySelector('.tizenFoundServer'), first, 'the button is kept');
+    assert.strictEqual(w.document.activeElement, first, 'and keeps the focus');
+
+    // Shown again with a new search (e.g. after a while): the same servers, the focus stays
+    T.discovery.get().servers.splice(0); // a list that is not a continuation: rendered again
+    T.discovery.get().servers.push({ Id: 'b', Name: 'B', Address: 'http://192.168.2.11:8096' }, { Id: 'a', Name: 'A', Address: 'http://192.168.2.128:8096' });
+    page.dispatchEvent(new w.CustomEvent('viewshow', { bubbles: true }));
+    assert.strictEqual(w.document.activeElement.getAttribute('data-address'), 'http://192.168.2.128:8096', 'focus on the same server');
+});
+
 test('Add Server page: nothing found', async () => {
-    const { w } = makeEnv({ network: { ip: '192.168.2.150', mask: '255.255.255.0' } });
+    const { w } = scanEnv({ network: NET });
     const { page } = addServerPage(w);
     await w.NativeShell.findServers(5000);
-    await new Promise(r => setTimeout(r, 10));
+    await sleep(10);
     assert.match(page.querySelector('.tizenFoundServers').textContent, /No servers found on your network/);
 });
 
 test('other pages are not changed', () => {
-    const { w } = makeEnv({ network: { ip: '192.168.2.150', mask: '255.255.255.0' } });
+    const { w } = scanEnv({ network: NET });
     const page = w.document.createElement('div');
     page.innerHTML = '<form class="loginForm"></form>';
     w.document.body.appendChild(page);

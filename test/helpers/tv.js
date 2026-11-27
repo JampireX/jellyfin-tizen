@@ -31,14 +31,33 @@ function makeEvents() {
     };
 }
 
-// Samsung AVPlay: a state machine that records the calls
+// Samsung AVPlay: a state machine that records the calls. Like the real one, it refuses other calls during a seek and
+// pause() outside PLAYING. Options: seekDelay, seekInIdleFails, seekInIdleSilent (never answers), prepareDelay,
+// prepareFails, openThrows, duration, tracks, noJump (no jumpForward/jumpBackward)
 function makeAvplay(opts, log) {
     let state = 'NONE';
     let listener = null;
+    let seeking = false;
     const fail = name => { const e = new Error(name); e.name = name; return e; };
+    // A call refused during a seek is recorded with 'refused'
+    const idle = name => {
+        if (seeking) {
+            log.avplay.push([name, 'refused']);
+            throw fail('InvalidStateError');
+        }
+    };
+    const seek = (name, ms, ok, err) => {
+        idle(name);
+        log.avplay.push([name, ms, state]);
+        if (state === 'IDLE' && opts.seekInIdleSilent) return;
+        if (opts.seekInIdleFails && state === 'IDLE') return setTimeout(() => err(fail('PLAYER_ERROR_SEEK_FAILED')), 1);
+        seeking = true;
+        setTimeout(() => { seeking = false; ok?.(); }, opts.seekDelay ?? 1);
+    };
     const av = {
         calls: log.avplay,
         get state() { return state; },
+        get seeking() { return seeking; },
         fire(name, ...args) { listener?.[name]?.(...args); },
         tracks: opts.tracks || [],
         open(url) {
@@ -47,11 +66,11 @@ function makeAvplay(opts, log) {
             if (state !== 'NONE' && state !== 'IDLE') throw fail('InvalidStateError');
             state = 'IDLE';
         },
-        close() { log.avplay.push(['close']); state = 'NONE'; listener = null; },
-        stop() { log.avplay.push(['stop']); if (state !== 'NONE') state = 'IDLE'; },
+        close() { log.avplay.push(['close']); state = 'NONE'; listener = null; seeking = false; },
+        stop() { log.avplay.push(['stop']); if (state !== 'NONE') state = 'IDLE'; seeking = false; },
         setListener(l) { log.avplay.push(['setListener']); listener = l; },
         setDisplayRect(...rect) { log.avplay.push(['setDisplayRect', ...rect]); },
-        setDisplayMethod(m) { log.avplay.push(['setDisplayMethod', m]); },
+        setDisplayMethod(m) { idle('setDisplayMethod'); log.avplay.push(['setDisplayMethod', m]); },
         prepareAsync(ok, err) {
             log.avplay.push(['prepareAsync']);
             if (state !== 'IDLE' && state !== 'READY') throw fail('InvalidStateError');
@@ -62,37 +81,54 @@ function makeAvplay(opts, log) {
             }, opts.prepareDelay ?? 1);
         },
         play() {
+            idle('play');
             log.avplay.push(['play']);
             if (!['READY', 'PLAYING', 'PAUSED'].includes(state)) throw fail('InvalidStateError');
             state = 'PLAYING';
         },
-        pause() { log.avplay.push(['pause']); if (state === 'PLAYING') state = 'PAUSED'; },
-        seekTo(ms, ok, err) {
-            log.avplay.push(['seekTo', ms, state]);
-            if (opts.seekInIdleFails && state === 'IDLE') return setTimeout(() => err(fail('PLAYER_ERROR_SEEK_FAILED')), 1);
-            setTimeout(ok, opts.seekDelay ?? 1);
+        pause() {
+            idle('pause');
+            log.avplay.push(['pause']);
+            if (state !== 'PLAYING' && state !== 'PAUSED') throw fail('InvalidStateError');
+            state = 'PAUSED';
         },
+        seekTo(ms, ok, err) { seek('seekTo', ms, ok, err); },
         getDuration() { return opts.duration ?? 7200000; },
         getState() { return state; },
         getTotalTrackInfo() {
+            idle('getTotalTrackInfo');
             if (state !== 'PLAYING' && state !== 'PAUSED') throw fail('InvalidStateError');
             return av.tracks;
         },
-        setSelectTrack(type, index) { log.avplay.push(['setSelectTrack', type, index]); },
-        setSilentSubtitle(on) { log.avplay.push(['setSilentSubtitle', on]); },
+        setSelectTrack(type, index) { idle('setSelectTrack'); log.avplay.push(['setSelectTrack', type, index]); },
+        setSilentSubtitle(on) { idle('setSilentSubtitle'); log.avplay.push(['setSilentSubtitle', on]); },
         setSubtitlePosition(ms) { log.avplay.push(['setSubtitlePosition', ms]); },
-        suspend() { log.avplay.push(['suspend']); },
+        suspend() { idle('suspend'); log.avplay.push(['suspend']); },
         restore() { log.avplay.push(['restore']); }
     };
+    if (!opts.noJump) {
+        av.jumpForward = (ms, ok, err) => seek('jumpForward', ms, ok, err);
+        av.jumpBackward = (ms, ok, err) => seek('jumpBackward', ms, ok, err);
+    }
     return av;
 }
 
 // Fake XMLHttpRequest. Answers: opts.answers[url], or for discovery probes of http://HOST:8096 opts.servers[HOST].
-// An answer: object (JSON body, status 200) | { status, body, delay, redirect } | 'error' | 'timeout' | undefined (timeout)
+// An answer: object (JSON body, status 200) | { status, body, delay, redirect } | 'error' (refused, after `delay` or
+// 1 ms) | 'timeout' | undefined (no answer, like a missing host).
+// xhr.timeout is honoured like a browser does: without an answer, or with a delay of xhr.timeout or more, ontimeout
+// fires after xhr.timeout ms. Without xhr.timeout an unanswered request fails after 1 ms (ontimeout or onerror).
+// Window timers: w.close() stops the pending requests. log.timeline: { url, start, end, result } in ms since makeEnv.
 function makeXhr(w, opts, log) {
     let inFlight = 0;
+    const t0 = Date.now();
     return class {
-        open(method, url) { this.method = method; this.url = url; }
+        open(method, url) { this.method = method; this.url = url; this.readyState = 1; }
+        abort() {
+            if (!this.pending) return;
+            w.clearTimeout(this.pending);
+            this.finish('abort', this.onabort);
+        }
         send(body) {
             const url = new URL(this.url);
             let answer = (opts.answers || {})[this.url];
@@ -100,20 +136,96 @@ function makeXhr(w, opts, log) {
                 answer = (opts.servers || {})[url.hostname];
             }
             log.requests.push(this.url);
+            const entry = { url: this.url, start: Date.now() - t0 };
+            log.timeline.push(entry);
             inFlight++;
             log.maxInFlight = Math.max(log.maxInFlight, inFlight);
-            const finish = handler => { inFlight--; handler && handler.call(this); };
-            setTimeout(() => {
-                if (answer === undefined || answer === 'timeout') return finish(this.ontimeout || this.onerror);
-                if (answer === 'error') return finish(this.onerror);
+            const timeout = this.timeout > 0 ? this.timeout : 0;
+            const answered = answer !== undefined && answer !== 'timeout';
+            const delay = (answered && answer.delay) || 1;
+            const timesOut = timeout > 0 && (!answered || delay >= timeout);
+            this.finish = (result, handler) => {
+                this.pending = null;
+                inFlight--;
+                entry.end = Date.now() - t0;
+                entry.result = result;
+                this.readyState = 4;
+                handler && handler.call(this);
+            };
+            this.pending = w.setTimeout(() => {
+                if (timesOut) return this.finish('timeout', this.ontimeout);
+                if (!answered) return this.finish('timeout', this.ontimeout || this.onerror);
+                if (answer === 'error') return this.finish('error', this.onerror);
                 const full = answer.status !== undefined || answer.body !== undefined || answer.redirect !== undefined;
                 this.status = full ? (answer.status ?? 200) : 200;
                 this.responseText = full ? (typeof answer.body === 'string' ? answer.body : JSON.stringify(answer.body ?? '')) : JSON.stringify(answer);
                 this.responseURL = answer.redirect || this.url;
-                finish(this.onload);
-            }, answer?.delay ?? 1);
+                this.finish(this.status, this.onload);
+            }, timesOut ? timeout : delay);
         }
     };
+}
+
+// A <video> or <audio> element that behaves like Chromium's: play() and pause() change `paused` at once, the events
+// are queued (they come later). Setting `src` runs the load algorithm: `paused` becomes true, abort and emptied are
+// queued (an empty src also queues an error). An element removed from the document while playing is paused (pause
+// queued). Events of an element outside the document don't reach the document. end(): the end of the media.
+export function makeMedia(w, tag = 'video', { attach = true } = {}) {
+    const m = w.document.createElement(tag);
+    const s = { paused: true, ended: false, error: null, loaded: false };
+    const queue = (...types) => w.setTimeout(() => types.forEach(type => m.dispatchEvent(new w.Event(type))), 0);
+    Object.defineProperty(m, 'paused', { get: () => s.paused, configurable: true });
+    Object.defineProperty(m, 'ended', { get: () => s.ended, configurable: true });
+    Object.defineProperty(m, 'error', { get: () => s.error, configurable: true });
+    Object.defineProperty(m, 'src', {
+        configurable: true,
+        get: () => m.getAttribute('src') || '',
+        set: value => { m.setAttribute('src', value); m.load(); }
+    });
+    m.load = () => {
+        if (s.loaded) queue('abort', 'emptied');
+        s.paused = true;
+        s.ended = false;
+        s.error = null;
+        s.loaded = !!m.getAttribute('src');
+        if (m.getAttribute('src') === '') {
+            s.error = { code: 4 };
+            queue('error');
+        }
+    };
+    m.play = () => {
+        const wasPaused = s.paused;
+        s.paused = false;
+        s.ended = false;
+        queue(...(wasPaused ? ['play', 'playing'] : ['playing']));
+        return w.Promise.resolve();
+    };
+    m.pause = () => {
+        if (s.paused) return;
+        s.paused = true;
+        queue('timeupdate', 'pause');
+    };
+    m.end = () => {
+        s.paused = true;
+        s.ended = true;
+        queue('timeupdate', 'pause', 'ended');
+    };
+    new w.MutationObserver(() => {
+        // w.document is gone after w.close()
+        if (!s.paused && w.document && !w.document.documentElement.contains(m)) m.pause();
+    }).observe(w.document, { childList: true, subtree: true });
+    if (attach) w.document.body.appendChild(m);
+    return m;
+}
+
+// Jellyfin Web's htmlVideoPlayer.stop(true): pause(), resetSrc() (onEndedInternal), then destroy(): resetSrc() again
+// and the element is removed at once. Its pause, abort and emptied events come after the removal.
+export function stopLikeJellyfin(m) {
+    const resetSrc = () => { m.src = ''; m.innerHTML = ''; m.removeAttribute('src'); };
+    m.pause();
+    resetSrc();
+    resetSrc();
+    m.parentNode.removeChild(m);
 }
 
 export function makeEnv(opts = {}) {
@@ -127,7 +239,7 @@ export function makeEnv(opts = {}) {
     const w = dom.window;
     const log = {
         registered: [], batch: null, unregistered: [], screensaver: [], launched: [], reloads: 0, properties: [],
-        requests: [], maxInFlight: 0, avplay: [], commands: [], seeks: [], toasts: [], loading: [], uploads: []
+        requests: [], timeline: [], maxInFlight: 0, avplay: [], commands: [], seeks: [], toasts: [], loading: [], uploads: []
     };
 
     for (const [key, value] of Object.entries(opts.localStorage || {})) w.localStorage.setItem(key, value);
@@ -228,15 +340,24 @@ export async function makeWeb(env, opts = {}) {
     const playbackManager = {
         isPlayingVideo: () => !!opts.playingVideo?.(),
         seekPercent: percent => log.seeks.push(percent),
+        seekRelative: (ticks, player) => log.seeks.push(['relative', ticks, player?.id]),
         getSubtitleUrl: (stream) => 'http://server:8096' + stream.DeliveryUrl
     };
+    // Jellyfin Web's window.Dashboard (utils/dashboard.js): the backdrop transparency of the video page
+    log.transparency = [];
+    w.Dashboard = { setBackdropTransparency: level => log.transparency.push(level) };
+    const settings = { ...(opts.appSettings || {}) };
     const web = {
         events,
         playbackManager,
         inputManager: { handleCommand: cmd => log.commands.push(cmd) },
         appRouter: { showVideoOsd: () => { log.osd = (log.osd || 0) + 1; return Promise.resolve(); } },
         loading: { show: () => log.loading.push('show'), hide: () => log.loading.push('hide') },
-        appSettings: { aspectRatio: v => (v === undefined ? aspectRatio : (aspectRatio = v)) },
+        appSettings: {
+            aspectRatio: v => (v === undefined ? aspectRatio : (aspectRatio = v)),
+            alwaysRemuxFlac: () => settings.alwaysRemuxFlac === true,
+            get: name => settings[name]
+        },
         globalize: { translate: k => k },
         toast: t => log.toasts.push(t),
         appHost: {

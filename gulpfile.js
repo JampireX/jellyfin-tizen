@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import gulp from 'gulp';
 import { parse } from 'node-html-parser';
 
@@ -7,8 +8,13 @@ import { parse } from 'node-html-parser';
 const WEB_DIR = path.resolve(process.env.JELLYFIN_WEB_DIR || 'node_modules/jellyfin-web/dist');
 const DEST_DIR = path.resolve('www');
 
-// The adapter between Jellyfin Web and the TV, loaded before Jellyfin Web in this order
-const ADAPTER_MODULES = new URL('./tizen/modules.json', import.meta.url);
+// The adapter between Jellyfin Web and the TV: its modules, joined in this order into one script loaded before
+// Jellyfin Web (one request at startup instead of a dozen), with a source map back to the modules
+const ADAPTER_DIR = process.env.JELLYFIN_TIZEN_ADAPTER_DIR // the override is for tests only
+    ? pathToFileURL(path.resolve(process.env.JELLYFIN_TIZEN_ADAPTER_DIR) + path.sep)
+    : new URL('./tizen/', import.meta.url);
+const ADAPTER_MODULES = new URL('modules.json', ADAPTER_DIR);
+const ADAPTER_SCRIPT = 'tizen.js';
 
 console.info('Using jellyfin-web from', WEB_DIR);
 
@@ -44,6 +50,67 @@ function copy() {
         .pipe(gulp.dest(DEST_DIR));
 }
 
+// Base64 VLQ of a source map segment value
+function vlq(value) {
+    const DIGITS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    let rest = value < 0 ? (-value << 1) | 1 : value << 1;
+    let out = '';
+
+    do {
+        let digit = rest & 31;
+        rest >>>= 5;
+        if (rest > 0) digit |= 32;
+        out += DIGITS[digit];
+    } while (rest > 0);
+
+    return out;
+}
+
+// Join the adapter modules into www/tizen.js, with a source map (line to line) that embeds the modules
+async function bundleAdapter() {
+    const modules = JSON.parse(await fs.promises.readFile(ADAPTER_MODULES, 'utf8'));
+    const lines = [];
+    const mappings = [];
+    const sources = [];
+    const sourcesContent = [];
+    let previousSource = 0;
+    let previousLine = 0;
+
+    for (const [index, module] of modules.entries()) {
+        const file = new URL(module, ADAPTER_DIR);
+
+        if (!fs.existsSync(file)) {
+            throw new Error(`tizen/modules.json lists ${module}, but tizen/${module} doesn't exist`);
+        }
+
+        const code = (await fs.promises.readFile(file, 'utf8')).replace(/\r\n/g, '\n').replace(/\n$/, '');
+
+        sources.push(`tizen/${module}`);
+        sourcesContent.push(code);
+
+        // A comment line between the modules (and `;` in case a module doesn't end with one)
+        lines.push(`;/* tizen/${module} */`);
+        mappings.push('');
+
+        code.split('\n').forEach((line, lineIndex) => {
+            lines.push(line);
+            // Column 0 of the generated line -> column 0 of the line in the module (fields are relative)
+            mappings.push('A' + vlq(index - previousSource) + vlq(lineIndex - previousLine) + 'A');
+            previousSource = index;
+            previousLine = lineIndex;
+        });
+    }
+
+    lines.push(`//# sourceMappingURL=${ADAPTER_SCRIPT}.map`);
+
+    const map = { version: 3, file: ADAPTER_SCRIPT, sourceRoot: '', sources, sourcesContent, names: [], mappings: mappings.join(';') };
+
+    await fs.promises.mkdir(DEST_DIR, { recursive: true });
+    await fs.promises.writeFile(path.join(DEST_DIR, ADAPTER_SCRIPT), lines.join('\n') + '\n');
+    await fs.promises.writeFile(path.join(DEST_DIR, `${ADAPTER_SCRIPT}.map`), JSON.stringify(map));
+    console.info(`Adapter: ${modules.length} modules in www/${ADAPTER_SCRIPT}`);
+}
+
 // Add required tags to index.html
 async function modifyIndex() {
     const html = await fs.promises.readFile(path.join(WEB_DIR, 'index.html'), 'utf8');
@@ -67,16 +134,14 @@ async function modifyIndex() {
 
     console.debug(`Found main bundle: ${main.getAttribute('src')}`);
 
-    // The adapter modules are deferred, so main must be deferred too to run after them
+    // The adapter is deferred, so main must be deferred too to run after it
     main.setAttribute('defer', '');
-
-    const modules = JSON.parse(await fs.promises.readFile(ADAPTER_MODULES, 'utf8'));
 
     main.insertAdjacentHTML('beforebegin', [
         // webapis.js must be loaded synchronously before any deferred script
         '<script src="$WEBAPIS/webapis/webapis.js"></script>',
         '<script>window.appMode=\'cordova\';</script>',
-        ...modules.map(module => `<script src="../tizen/${module}" defer></script>`)
+        `<script src="${ADAPTER_SCRIPT}" defer></script>`
     ].join('\n'));
 
     await fs.promises.mkdir(DEST_DIR, { recursive: true });
@@ -87,11 +152,12 @@ async function modifyIndex() {
 const build = gulp.series(
     checkWeb,
     clean,
-    gulp.parallel(copy, modifyIndex)
+    gulp.parallel(copy, modifyIndex, bundleAdapter)
 );
 
 // Export tasks so they can be run individually
 export {
+    bundleAdapter,
     clean,
     copy,
     modifyIndex
