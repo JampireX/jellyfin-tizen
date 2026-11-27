@@ -88,13 +88,19 @@ If any changes are made to `jellyfin-web/dist/`, the `jellyfin-tizen/www/` direc
 > Make sure you select the appropriate Certificate Profile in Tizen Certificate Manager. This determines which devices you can install the widget on.
 
 ```sh
-tizen build-web -e ".*" -e gulpfile.js -e README.md -e "node_modules/*" -e "package*.json" -e "test/*" -e "yarn.lock"
+tizen build-web -e ".*" -e gulpfile.js -e README.md -e "node_modules/*" -e "package*.json" -e "test/*" -e "tools/*" -e "yarn.lock"
 tizen package -t wgt -o . -- .buildResult
 ```
 
 > You should get `Jellyfin.wgt`.
 
 > The Tizen extension for VS Code uses the same CLI. Make sure `node_modules` is excluded from the package.
+
+## Prebuilt Builds
+
+The `Build` workflow builds the app on every push. Builds of the default branch (and hourly builds for new Jellyfin Web releases) are published as a release `jellyfin-tizen-<Jellyfin Web tag>`, e.g. `jellyfin-tizen-v12.4`, with unsigned app files (`jellyfin-tizen.tar.gz`) and `build-info.env`.
+
+To keep TVs up to date automatically from a Synology NAS, see [tools/dsm](tools/dsm/README.md).
 
 ## Deployment
 

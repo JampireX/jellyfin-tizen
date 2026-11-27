@@ -1,27 +1,76 @@
 name: Build
 
+# Builds the app on every push. Pushes to the default branch are published as a release
+# `jellyfin-tizen-<jellyfin web tag>` (e.g. `jellyfin-tizen-v12.4`) with `jellyfin-tizen.tar.gz`
+# (unsigned app files) and `build-info.env`.
+# The schedule picks up new Jellyfin Web releases; it's a no-op when nothing changed.
+# tools/dsm/jellyfin-tizen-updater.sh downloads, signs and installs these builds.
+
 on:
   push:
     branches:
-      - master
+      - '**'
   pull_request:
+  schedule:
+    - cron: '23 * * * *'
   workflow_dispatch:
     inputs:
-      web-branch:
-        description: Jellyfin Web branch
-        required: true
-        default: release-12.z
+      web-ref:
+        description: Jellyfin Web tag or branch (empty = latest release)
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build
+  prepare:
+    name: Prepare
     runs-on: ubuntu-latest
 
-    env:
-      JELLYFIN_WEB_BRANCH: ${{ inputs.web-branch || 'release-12.z' }}
+    outputs:
+      web-ref: ${{ steps.web.outputs.ref }}
+      tag: ${{ steps.web.outputs.tag }}
+      skip: ${{ steps.check.outputs.skip }}
+
+    steps:
+    - name: Resolve Jellyfin Web version
+      id: web
+      env:
+        GH_TOKEN: ${{ github.token }}
+        INPUT_REF: ${{ inputs.web-ref }}
+      run: |
+        ref="${INPUT_REF:-$(gh api repos/jellyfin/jellyfin-web/releases/latest -q .tag_name)}"
+        sha="$(gh api "repos/jellyfin/jellyfin-web/commits/$ref" -q .sha)"
+        tag="jellyfin-tizen-${ref//\//-}"
+        echo "Jellyfin Web $ref ($sha), release $tag"
+        {
+          echo "ref=$ref"
+          echo "sha=$sha"
+          echo "tag=$tag"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Check published build
+      id: check
+      if: github.event_name == 'schedule'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ steps.web.outputs.tag }}
+        WEB_SHA: ${{ steps.web.outputs.sha }}
+      run: |
+        skip=false
+        if gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p build-info.env -O build-info.env 2>/dev/null \
+            && grep -qx "WEB_SHA=$WEB_SHA" build-info.env && grep -qx "TIZEN_ID=$GITHUB_SHA" build-info.env; then
+          echo "Already published: $TAG"
+          skip=true
+        fi
+        echo "skip=$skip" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build
+    needs: prepare
+    if: needs.prepare.outputs.skip != 'true'
+    runs-on: ubuntu-latest
 
     steps:
     - name: Checkout
@@ -33,7 +82,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: jellyfin/jellyfin-web
-        ref: ${{ env.JELLYFIN_WEB_BRANCH }}
+        ref: ${{ needs.prepare.outputs.web-ref }}
         path: jellyfin-web
 
     - name: Setup Node.js
@@ -63,14 +112,52 @@ jobs:
       working-directory: jellyfin-tizen
       run: npm test
 
-    - name: Upload Interface
+    - name: Package
+      working-directory: jellyfin-tizen
+      env:
+        WEB_REF: ${{ needs.prepare.outputs.web-ref }}
+        TIZEN_ID: ${{ github.sha }}
+      run: |
+        bash tools/package.sh ../jellyfin-web "$RUNNER_TEMP/out"
+        tar -czf "$RUNNER_TEMP/out/jellyfin-tizen.tar.gz" -C "$RUNNER_TEMP/out/package" .
+        cat "$RUNNER_TEMP/out/build-info.env"
+
+    - name: Upload
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: jellyfin-tizen
         path: |
-          jellyfin-tizen/config.xml
-          jellyfin-tizen/icon.png
-          jellyfin-tizen/index.html
-          jellyfin-tizen/tizen.js
-          jellyfin-tizen/www/
+          ${{ runner.temp }}/out/jellyfin-tizen.tar.gz
+          ${{ runner.temp }}/out/build-info.env
         if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: [prepare, build]
+    if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    concurrency:
+      group: publish-${{ needs.prepare.outputs.tag }}
+
+    steps:
+    - name: Download
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: jellyfin-tizen
+
+    - name: Publish release
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ needs.prepare.outputs.tag }}
+        WEB_REF: ${{ needs.prepare.outputs.web-ref }}
+      run: |
+        # Replace the previous build for this Jellyfin Web version
+        gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --cleanup-tag -y 2>/dev/null || true
+        gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+          --title "Jellyfin Tizen (Jellyfin Web $WEB_REF)" \
+          --notes "$(printf 'Unsigned build of %s with Jellyfin Web `%s`.\n\n```\n%s\n```\n' "$GITHUB_SHA" "$WEB_REF" "$(cat build-info.env)")" \
+          jellyfin-tizen.tar.gz build-info.env
