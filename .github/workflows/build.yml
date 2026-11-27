@@ -50,7 +50,7 @@ jobs:
     - name: App revision
       id: app
       run: |
-        commit="$(git log -1 --format=%H -- tizen.js config.xml index.html icon.png LICENSE gulpfile.js package.json package-lock.json tools/package.sh)"
+        commit="$(git log -1 --format=%H -- tizen config.xml index.html icon.png LICENSE gulpfile.js package.json package-lock.json tools/package.sh)"
         echo "App revision: $commit"
         echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
@@ -98,6 +98,8 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         path: jellyfin-tizen
+        # The history gives the build number of the app version (tools/package.sh)
+        fetch-depth: 0
 
     - name: Checkout Jellyfin Web
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

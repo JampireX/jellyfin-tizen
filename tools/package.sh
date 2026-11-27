@@ -6,13 +6,15 @@
 # Usage: tools/package.sh <jellyfin-web source dir> <output dir>
 #
 # Output:
-#   <output>/package/         App files (same exclusions as `tizen build-web` in README),
-#                             app version in config.xml follows Jellyfin Web
+#   <output>/package/         App files (same exclusions as `tizen build-web` in README), with the app version
+#                             <Jellyfin Web major>.<minor>.<build> in config.xml
 #   <output>/build-info.env   WEB_REF, WEB_SHA, WEB_VERSION, TIZEN_ID, APP_ID, APP_VERSION, BUILT_AT
 #
 # Environment:
 #   WEB_REF    Jellyfin Web branch or tag (label only)
 #   TIZEN_ID   Jellyfin Tizen revision (default: git commit of this repository)
+#   APP_BUILD  Build number, the third part of the app version (default: number of commits up to TIZEN_ID,
+#              so it grows with every change of the app)
 
 set -euo pipefail
 
@@ -50,12 +52,15 @@ for file in "$ROOT"/*; do
     cp -a "$file" "$OUT/package/"
 done
 
-# App version follows Jellyfin Web (Tizen format: x.y.z, x/y <= 255, z <= 65535)
-APP_VERSION="$WEB_VERSION"
-IFS=. read -r major minor patch extra <<< "$APP_VERSION" || true
+# App version: <Jellyfin Web major>.<minor>.<build> (Tizen format: x.y.z, x/y <= 255, z <= 65535).
+# Every build of the app gets its own version; the Jellyfin Web version is in build-info.env.
+BUILD="${APP_BUILD:-$(git -C "$ROOT" rev-list --count "$TIZEN_ID" 2>/dev/null || true)}"
+IFS=. read -r major minor patch extra <<< "$WEB_VERSION" || true
+[[ "$BUILD" =~ ^[0-9]+$ ]] || BUILD="${patch:-}"
+APP_VERSION="${major:-}.${minor:-}.$BUILD"
 
-if [[ "${major:-}" =~ ^[0-9]+$ && "${minor:-}" =~ ^[0-9]+$ && "${patch:-}" =~ ^[0-9]+$ && -z "${extra:-}" ]] \
-        && [ "$major" -le 255 ] && [ "$minor" -le 255 ] && [ "$patch" -le 65535 ]; then
+if [[ "${major:-}" =~ ^[0-9]+$ && "${minor:-}" =~ ^[0-9]+$ && "$BUILD" =~ ^[0-9]+$ && -z "${extra:-}" ]] \
+        && [ "$major" -le 255 ] && [ "$minor" -le 255 ] && [ "$BUILD" -le 65535 ]; then
     sed -i -E "s/(<widget [^>]*version=\")[^\"]*\"/\1$APP_VERSION\"/" "$OUT/package/config.xml"
 else
     APP_VERSION="$(sed -n -E 's/.*<widget [^>]*version="([^"]*)".*/\1/p' "$OUT/package/config.xml")"

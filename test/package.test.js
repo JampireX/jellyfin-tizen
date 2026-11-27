@@ -20,7 +20,8 @@ async function setup(t, { webVersion = '12.4.0', www = true } = {}) {
     const files = {
         'config.xml': fs.readFileSync(path.join(ROOT, 'config.xml'), 'utf8'),
         'index.html': '<meta http-equiv="refresh" content="0; url=www/index.html" />',
-        'tizen.js': '// adapter',
+        'tizen/core.js': '// adapter',
+        'tizen/modules.json': '["core.js"]',
         'icon.png': 'png',
         'LICENSE': 'MPL',
         'www/index.html': 'web',
@@ -64,7 +65,7 @@ test('stages only the app files', async t => {
 
     assert.strictEqual(r.code, 0, r.stderr);
     assert.deepStrictEqual(listFiles(path.join(s.out, 'package')),
-        ['LICENSE', 'config.xml', 'icon.png', 'index.html', 'tizen.js', 'www', 'www/index.html', 'www/main.jellyfin.bundle.js']);
+        ['LICENSE', 'config.xml', 'icon.png', 'index.html', 'tizen', 'tizen/core.js', 'tizen/modules.json', 'www', 'www/index.html', 'www/main.jellyfin.bundle.js']);
 });
 
 test('writes the build info', async t => {
@@ -118,4 +119,30 @@ test('fails without www (app not built)', async t => {
 
     assert.notStrictEqual(r.code, 0);
     assert.match(r.stderr, /build the app first/);
+});
+
+test('app version: Jellyfin Web major.minor and the build number (APP_BUILD)', async t => {
+    const s = await setup(t, { webVersion: '12.4.0' });
+    assert.strictEqual((await s.pack({ APP_BUILD: '57' })).code, 0);
+    assert.strictEqual(appVersion(s.out), '12.4.57');
+    assert.strictEqual(buildInfo(s.out).APP_VERSION, '12.4.57');
+    assert.strictEqual(buildInfo(s.out).WEB_VERSION, '12.4.0', 'the Jellyfin Web version stays in the build info');
+
+    assert.strictEqual((await s.pack({ APP_BUILD: '70000' })).code, 0, 'too big for Tizen');
+    assert.notStrictEqual(appVersion(s.out), '12.4.70000');
+});
+
+test('app version: the build number is the number of commits up to the app revision', async t => {
+    const s = await setup(t, { webVersion: '12.4.0' });
+    for (const args of [['init', '-q'], ['add', '.'], ['commit', '-q', '-m', 'one'], ['commit', '-q', '--allow-empty', '-m', 'two'], ['commit', '-q', '--allow-empty', '-m', 'three']]) {
+        assert.strictEqual((await run('git', args, { cwd: s.repo, env: GIT_ENV })).code, 0);
+    }
+    const second = (await run('git', ['rev-parse', 'HEAD~1'], { cwd: s.repo })).stdout.trim();
+
+    assert.strictEqual((await s.pack({ TIZEN_ID: second })).code, 0);
+    assert.strictEqual(appVersion(s.out), '12.4.2');
+
+    const head = (await run('git', ['rev-parse', 'HEAD'], { cwd: s.repo })).stdout.trim();
+    assert.strictEqual((await s.pack({ TIZEN_ID: head })).code, 0);
+    assert.strictEqual(appVersion(s.out), '12.4.3', 'a later app commit gets a higher version');
 });
