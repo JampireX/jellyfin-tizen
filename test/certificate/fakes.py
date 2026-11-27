@@ -4,7 +4,9 @@ import datetime
 import email
 import email.policy
 import http.server
+import json
 import socket
+import ssl
 import struct
 import threading
 from pathlib import Path
@@ -16,6 +18,8 @@ from cryptography.x509.oid import NameOID
 
 TOKEN = {"access_token": "token-123", "userId": "user-42", "inputEmailID": "user@example.com"}
 DEVICE_PROFILE = '<?xml version="1.0" encoding="UTF-8"?><profile><deviceid>TEST</deviceid></profile>'
+PACKAGE_URI = "URN:tizen:packageid="
+DEVICE_URI_PREFIX = "URN:tizen:deviceid="
 
 
 def _name(cn):
@@ -32,23 +36,54 @@ class TestCA:
                      .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
                      .sign(self.key, hashes.SHA256()))
 
-    def issue(self, csr, days=365, key=None):
+    def issue(self, csr, days=365, key=None, extensions=None):
+        """A certificate for the CSR, with the CSR's extensions or `extensions` (values, not critical)."""
         now = datetime.datetime.now(datetime.timezone.utc)
         builder = (x509.CertificateBuilder().subject_name(csr.subject).issuer_name(self.cert.subject)
                    .public_key(key.public_key() if key else csr.public_key()).serial_number(x509.random_serial_number())
                    .not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=days)))
-        for extension in csr.extensions:
-            builder = builder.add_extension(extension.value, extension.critical)
+        if extensions is None:
+            for extension in csr.extensions:
+                builder = builder.add_extension(extension.value, extension.critical)
+        else:
+            for value in extensions:
+                builder = builder.add_extension(value, False)
         return builder.sign(self.key, hashes.SHA256()).public_bytes(serialization.Encoding.PEM).decode()
+
+    def server_context(self, host="127.0.0.1"):
+        """A TLS server context with a certificate for `host` issued by this CA."""
+        import ipaddress
+        import tempfile
+
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(_name(host)).issuer_name(self.cert.subject)
+                .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                .not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=30))
+                .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address(host))]), False)
+                .sign(self.key, hashes.SHA256()))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cert_file, key_file = Path(tmp) / "cert.pem", Path(tmp) / "key.pem"
+            cert_file.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+            key_file.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                   serialization.NoEncryption()))
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(str(cert_file), str(key_file))
+        return context
 
     def write(self, path):
         Path(path).write_bytes(self.cert.public_bytes(serialization.Encoding.PEM))
 
 
 class SamsungService:
-    """Fake https://svdca.samsungqbe.com over HTTP."""
+    """Fake https://svdca.samsungqbe.com over HTTP (or HTTPS with a certificate of `tls_ca`).
 
-    def __init__(self, ca_dir):
+    Like the real service it checks the token (401 with a JSON error), answers errors as JSON and puts
+    the DUIDs of the request into the distributor certificate itself, instead of copying the CSR's extensions.
+    """
+
+    def __init__(self, ca_dir, tls_ca=None):
         self.author_ca = TestCA("Test Samsung VD Author CA")
         self.distributor_ca = TestCA("Test VD DEVELOPER Public CA Class")
         self.author_ca.write(Path(ca_dir) / "vd_tizen_dev_author_ca.cer")
@@ -58,6 +93,9 @@ class SamsungService:
         self.status = 200
         self.author_days = 365
         self.wrong_issuer = False
+        self.drop_duids = set()  # DUIDs left out of the distributor certificate
+        self.profile = DEVICE_PROFILE  # the answer of /apis/v1/distributors
+        self.truncate = set()  # paths whose answer breaks off after a few bytes
 
         service = self
 
@@ -81,31 +119,56 @@ class SamsungService:
                 service.requests.append((self.path, fields, files))
 
                 if service.status != 200:
-                    self._send(service.status, "refused")
+                    self._error(service.status, "REQUEST_REFUSED", "refused")
+                    return
+
+                if fields.get("access_token") != TOKEN["access_token"] or fields.get("user_id") != TOKEN["userId"]:
+                    self._error(401, "UNAUTHORIZED", "Invalid access token")
                     return
 
                 csr = x509.load_pem_x509_csr(files["csr"][2])
 
                 if self.path == "/apis/v3/authors":
                     ca = TestCA("Somebody else") if service.wrong_issuer else service.author_ca
-                    self._send(200, ca.issue(csr, days=service.author_days))
+                    self._send(200, ca.issue(csr, days=service.author_days, extensions=[]))
                 elif self.path == "/apis/v1/distributors":
-                    self._send(200, DEVICE_PROFILE)
+                    self._send(200, service.profile)
                 elif self.path == "/apis/v3/distributors":
-                    self._send(200, service.distributor_ca.issue(csr))
+                    self._send(200, service.distributor_ca.issue(csr, extensions=[service.device_names(csr)]))
                 else:
-                    self._send(404, "")
+                    self._error(404, "NOT_FOUND", "Not found")
 
-            def _send(self, code, text):
+            def _error(self, code, name, message):
+                self._send(code, json.dumps({"error": {"code": name, "message": message}}), "application/json")
+
+            def _send(self, code, text, content_type="text/plain"):
                 data = text.encode()
                 self.send_response(code)
+                self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
+                if self.path in service.truncate:
+                    self.wfile.write(data[:10])
+                    self.close_connection = True
+                    return
                 self.wfile.write(data)
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = "http://127.0.0.1:{}".format(self.server.server_address[1])
+        if tls_ca is not None:
+            self.server.socket = tls_ca.server_context().wrap_socket(self.server.socket, server_side=True)
+        self.url = "{}://127.0.0.1:{}".format("https" if tls_ca else "http", self.server.server_address[1])
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def device_names(self, csr):
+        """The names of the distributor certificate: the package and the requested DUIDs except the dropped."""
+        try:
+            requested = csr.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+            uris = requested.get_values_for_type(x509.UniformResourceIdentifier)
+        except x509.ExtensionNotFound:
+            uris = []
+        duids = [u[len(DEVICE_URI_PREFIX):] for u in uris if u.startswith(DEVICE_URI_PREFIX)]
+        names = [PACKAGE_URI] + [DEVICE_URI_PREFIX + d for d in duids if d not in self.drop_duids]
+        return x509.SubjectAlternativeName([x509.UniformResourceIdentifier(u) for u in names])
 
     def close(self):
         self.server.shutdown()

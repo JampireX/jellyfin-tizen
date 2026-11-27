@@ -3,6 +3,8 @@
 import http.server
 import json
 import os
+import socket
+import threading
 import time
 import urllib.parse
 import webbrowser
@@ -16,6 +18,8 @@ SERVICE_ID = "v285zxnl3h"  # Samsung's client for Tizen tools
 CALLBACK_PATH = "/signin/callback"
 PORTS = range(4794, 4814)
 TIMEOUT = 300
+CONNECTION_TIMEOUT = 10  # an idle connection (e.g. a browser's preconnect) is closed after this
+_WINDOWS = os.name == "nt"
 
 Token = namedtuple("Token", "access_token user_id email")
 
@@ -48,6 +52,10 @@ def parse_token(code):
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
+    # Every connection has its own thread (see _Server) and a read timeout, so a connection the
+    # browser opens and leaves idle neither blocks the real callback nor outlives the deadline
+    timeout = CONNECTION_TIMEOUT
+
     def log_message(self, *args):
         pass
 
@@ -70,13 +78,18 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             code = extract_code(body, url.query)
             if not code:
                 raise CertificateToolError("Samsung login returned no code")
-            self.server.result = parse_token(code)
+            result = parse_token(code)
         except CertificateToolError as err:
-            self.server.result = err
-            self._answer(400, "Login failed", str(err))
-            return
+            result = err
 
-        self._answer(200, "Login successful", "You can close this window and return to the script.")
+        # Answer first: the script may exit as soon as it has the result
+        try:
+            if isinstance(result, Exception):
+                self._answer(400, "Login failed", str(result))
+            else:
+                self._answer(200, "Login successful", "You can close this window and return to the script.")
+        finally:
+            self.server.set_result(result)
 
     def do_GET(self):
         self._handle("")
@@ -86,11 +99,38 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self._handle(self.rfile.read(length).decode("utf-8", "replace"))
 
 
+class _Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    block_on_close = False  # don't wait for idle connections of the browser when closing
+
+    def __init__(self, address):
+        # On Windows SO_REUSEADDR lets a socket bind a port another process still listens on, and the
+        # redirect could reach that process (e.g. another run of the script): bind exclusively there
+        self.allow_reuse_address = not _WINDOWS
+        self.result = None
+        self._lock = threading.Lock()
+        super().__init__(address, _Handler)
+
+    def server_bind(self):
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if _WINDOWS and exclusive is not None:
+            self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        super().server_bind()
+
+    def set_result(self, result):
+        with self._lock:
+            if self.result is None:
+                self.result = result
+
+    def handle_error(self, request, client_address):
+        pass  # a connection the browser closed or left idle; no traceback
+
+
 def _bind():
     for port in PORTS:
         try:
             # Loopback only: the redirect goes to localhost, nobody else should post a token here
-            return http.server.HTTPServer(("127.0.0.1", port), _Handler)
+            return _Server(("127.0.0.1", port))
         except OSError:
             continue
 
@@ -100,8 +140,9 @@ def _bind():
 def login(open_browser=True, timeout=TIMEOUT, show_url=print):
     """Log in to a Samsung Account in the browser and return the Token."""
     server = _bind()
-    server.result = None
-    server.timeout = 1
+    # handle_request() returns at least this often: the result of a handler thread is seen soon,
+    # and the deadline and Ctrl+C (also on Windows) work
+    server.timeout = 0.25
 
     port = server.server_address[1]
     redirect = "http://localhost:{}{}".format(port, CALLBACK_PATH)
@@ -122,7 +163,7 @@ def login(open_browser=True, timeout=TIMEOUT, show_url=print):
         while server.result is None:
             if time.monotonic() > deadline:
                 raise CertificateToolError("No login within {} minutes".format(timeout // 60))
-            server.handle_request()
+            server.handle_request()  # starts a thread for a connection and returns
     finally:
         server.server_close()
 

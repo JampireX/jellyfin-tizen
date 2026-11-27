@@ -134,6 +134,12 @@ def device_ids(cert):
             if uri.startswith(DEVICE_URI_PREFIX)]
 
 
+def missing_devices(cert, duid_list):
+    """The DUIDs of `duid_list` that are not in the distributor certificate."""
+    issued = {duid.upper() for duid in device_ids(cert)}
+    return [duid for duid in duid_list if duid.upper() not in issued]
+
+
 def expires(cert):
     try:
         return cert.not_valid_after_utc
