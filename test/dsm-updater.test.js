@@ -397,3 +397,19 @@ test('--duid reports a TV that cannot be read', async t => {
     assert.match(r.stderr, /Can't read the DUID of 127\.0\.0\.1/);
     assert.ok(!fs.existsSync(path.join(ctx.fake, 'image')), 'image removed');
 });
+
+test('only the updater copied, without lib/ and container/: fails at once with a hint', async t => {
+    const dir = tmpDir(t);
+    const copy = path.join(dir, 'jellyfin-tizen-updater.sh');
+    fs.copyFileSync(UPDATER, copy);
+
+    const r = await run('bash', [copy, '--tv', TV1, '--duid', '--work', path.join(dir, 'work')], {
+        env: { JELLYFIN_TIZEN_ALLOW_NON_ROOT: '1' }
+    });
+
+    assert.strictEqual(r.code, 1);
+    assert.match(r.stderr, /lib\/common\.sh or container\/ not found: copy the whole tools\/dsm directory/);
+    assert.match(r.stderr, /tar -xz --strip-components=3 jellyfin-tizen-master\/tools\/dsm/);
+    assert.doesNotMatch(r.stderr, /command not found/);
+    assert.deepStrictEqual(fs.readdirSync(dir), ['jellyfin-tizen-updater.sh'], 'nothing created');
+});

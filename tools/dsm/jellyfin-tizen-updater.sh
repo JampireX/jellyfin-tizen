@@ -37,8 +37,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONTAINER_DIR="$SCRIPT_DIR/container"
 
 for lib in common state release tv certs docker; do
+    if [ ! -f "$SCRIPT_DIR/lib/$lib.sh" ] || [ ! -f "$CONTAINER_DIR/install.sh" ]; then
+        echo "ERROR: $SCRIPT_DIR/lib/$lib.sh or container/ not found: copy the whole tools/dsm directory, e.g." >&2
+        echo "  cd $SCRIPT_DIR && curl -fsSL https://github.com/JampireX/jellyfin-tizen/archive/refs/heads/master.tar.gz | tar -xz --strip-components=3 jellyfin-tizen-master/tools/dsm" >&2
+        exit 1
+    fi
+
     # shellcheck source=/dev/null
-    . "$SCRIPT_DIR/lib/$lib.sh"
+    . "$SCRIPT_DIR/lib/$lib.sh" || { echo "ERROR: Can't load $SCRIPT_DIR/lib/$lib.sh" >&2; exit 1; }
 done
 
 TVS=()
