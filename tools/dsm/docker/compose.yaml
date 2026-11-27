@@ -1,0 +1,25 @@
+# Synology Container Manager -> Project -> Create -> paste this file (see tools/dsm/README.md).
+services:
+  jellyfin-tizen-updater:
+    image: ghcr.io/jampirex/jellyfin-tizen-updater:latest
+    container_name: jellyfin-tizen-updater
+    restart: unless-stopped
+    # The TV accepts connections only from its Host PC IP: the NAS
+    network_mode: host
+    environment:
+      # TV address(es), separated by spaces or commas
+      TV_IP: "192.168.2.150"
+      # Jellyfin server: the build for its version is installed
+      JELLYFIN_SERVER: "http://127.0.0.1:8096"
+      # Check every N seconds
+      CHECK_INTERVAL: "60"
+      TZ: "Europe/Moscow"
+      # Optional:
+      # INSTALL_WHEN_VISIBLE: "1"   # install even if Jellyfin is on the TV screen
+      # REMOVE_IMAGE: "1"           # remove the Tizen SDK image (~2 GB) after use
+      # NOTIFY: "0"                 # no DSM notifications
+    volumes:
+      # Pull the Tizen SDK image and run the SDK container on the NAS
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Certificate (certs/), state and logs: the SAME path inside and outside
+      - /volume1/docker/jellyfin-tizen:/volume1/docker/jellyfin-tizen

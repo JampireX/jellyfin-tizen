@@ -1,152 +1,150 @@
 # Автообновление Jellyfin на Samsung TV с Synology DSM
 
 ```
-git push в master ──► GitHub Actions (Build) ──► Release "jellyfin-tizen-<версия web>"
-                                                      │  jellyfin-tizen.tar.gz + build-info.env
-                                                      ▼
-DSM, каждую минуту: jellyfin-tizen-updater.sh
-  1. версия сервера Jellyfin → нужная сборка (например jellyfin-tizen-v12.4), проверка по build-info.env
-  2. есть ТВ без этой сборки, и он готов? иначе выход (~1 с)
-  3. скачать сборку → подписать и установить в контейнере Tizen SDK → удалить сборку и контейнер
+git push в master ──► GitHub Actions ──► Release "jellyfin-tizen-<версия web>" (сборка приложения)
+                                     └─► ghcr.io/jampirex/jellyfin-tizen-updater (образ апдейтера)
+
+Container Manager: проект jellyfin-tizen-updater (контейнер работает постоянно)
+  каждые CHECK_INTERVAL секунд:
+  1. версия сервера Jellyfin → нужная сборка, проверка по build-info.env (~300 байт)
+  2. есть ТВ без этой сборки, и он готов? иначе ждать
+  3. скачать сборку → через Docker NAS скачать образ Tizen SDK (один раз) и запустить SDK-контейнер →
+     подписать и установить → уведомление в DSM
 ```
 
-NAS ничего не собирает. Сертификат и пароль остаются на NAS: в GitHub публикуется неподписанная сборка.
-После обновления на диске остаются только `logs/` и `state/` (несколько файлов по нескольку байт).
+Сертификат и пароль остаются на NAS: в GitHub публикуется неподписанная сборка.
 
-## Структура
+## 1. Подготовка (один раз)
 
-```
-tools/dsm/
-├── jellyfin-tizen-updater.sh   точка входа (планировщик задач)
-├── lib/
-│   ├── common.sh               лог, ошибки, проверки, разбор JSON/env
-│   ├── state.sh                блокировка, статусы, повторы, что установлено на ТВ
-│   ├── release.sh              выбор и скачивание сборки из GitHub Releases
-│   ├── tv.sh                   готовность ТВ (вкл., режим разработчика, IP хоста, Jellyfin не на экране)
-│   ├── certs.sh                сертификат и пароли
-│   └── docker.sh               образ (скачивается один раз), запуск и удаление контейнеров
-└── container/                  выполняется внутри контейнера Tizen SDK
-    ├── connect.sh              подключение к ТВ по sdb
-    ├── install.sh              подпись и установка
-    └── duid.sh                 DUID телевизора (для сертификата)
-```
-
-## 1. GitHub
-
-1. Включите Actions в форке: вкладка **Actions** → включить workflows.
-2. Каждый пуш в `master` собирает приложение и обновляет Release `jellyfin-tizen-<версия web>`. Пуши в другие ветки и PR только собираются и тестируются.
-3. Раз в час workflow проверяет новые релизы Jellyfin Web. Если сборка уже опубликована, он завершается за секунды.
-4. Сборка под другую версию web: **Actions → Build → Run workflow**, `web-ref` = например `v12.3`.
-
-## 2. Synology (один раз)
-
-Требования: DSM 7.2+, **x86_64** (образ Tizen SDK только amd64), пакет **Container Manager**, около 3 ГБ свободного места (образ Tizen SDK ~2 ГБ хранится постоянно).
+Требования: DSM 7.2+, **x86_64**, пакет **Container Manager**, ~3 ГБ места (образ Tizen SDK ~2 ГБ хранится постоянно).
 
 1. **Центр пакетов** → установить **Container Manager**.
-2. **Панель управления → Терминал и SNMP** → включить **SSH** (после настройки можно выключить).
+2. **File Station** → в общей папке `docker` создать `jellyfin-tizen/certs` и положить туда `author.p12`, `distributor.p12`, `device-profile.xml`, `passwords.env` (их выдаёт [`tools/certificate`](../certificate/README.md)). В **Панель управления → Общая папка → docker → Разрешения** оставить доступ только администраторам.
 3. Закрепить в роутере IP за NAS и телевизором.
-4. Скачать скрипты (по SSH):
-   ```sh
-   sudo -i
-   mkdir -p /volume1/docker/jellyfin-tizen/certs
-   cd /volume1/docker/jellyfin-tizen
-   curl -fsSL https://github.com/JampireX/jellyfin-tizen/archive/refs/heads/master.tar.gz \
-       | tar -xz --strip-components=3 jellyfin-tizen-master/tools/dsm
-   chmod -R go-rwx /volume1/docker/jellyfin-tizen
-   ```
-   Так же обновляются скрипты. Образ Docker скачивать вручную не нужно.
-5. Сертификат — в `/volume1/docker/jellyfin-tizen/certs`. Нет сертификата — выпусти его скриптом [`tools/certificate`](../certificate/README.md) на ПК (Tizen Studio не нужен); DUID телевизора для него выдаст NAS:
-   ```sh
-   bash /volume1/docker/jellyfin-tizen/jellyfin-tizen-updater.sh --tv 192.168.1.50 --duid
-   ```
-   - `author.p12`, `distributor.p12` — из `~/SamsungCertificate/<профиль>/` на ПК, где создавался сертификат Samsung (в Windows `C:\Users\<имя>\SamsungCertificate\<профиль>\`). В сертификат должен входить DUID телевизора;
-   - `device-profile.xml` — оттуда же, если есть (будет отправлен на ТВ);
-   - `passwords.env`:
-     ```
-     AUTHOR_PASSWORD=пароль_автора
-     DISTRIBUTOR_PASSWORD=пароль_дистрибьютора
-     ```
-     Если пароль один, достаточно `CERT_PASSWORD=...`. Пробелы вокруг `=` не ставьте.
-   - В **Панель управления → Общая папка → docker → Разрешения** оставьте доступ только администраторам.
+4. На ТВ: **Apps** → `12345` (на One UI: **Apps → App Settings** → `12345`) → **Developer mode: On**, **Host PC IP** = IP NAS → перезагрузить ТВ (держать кнопку питания до логотипа).
 
-   Без сертификата (`--certs` не указан) используется тестовый сертификат Tizen, но ТВ с Tizen 8+ его обычно не принимают.
+## 2. Проект в Container Manager
 
-## 3. Телевизор
+**Container Manager → Проект → Создать**:
+- **Название проекта:** `jellyfin-tizen-updater`
+- **Путь:** `/docker/jellyfin-tizen` (та же папка)
+- **Источник:** «Создать docker-compose.yml» → вставить и поправить `TV_IP`, `JELLYFIN_SERVER`, `TZ`:
 
-**Apps** → набрать `12345` (на One UI: **Apps → App Settings** → `12345`) → **Developer mode: On**, **Host PC IP** = IP NAS → **OK** → полностью перезагрузить ТВ: держать кнопку питания до логотипа Samsung.
-
-## 4. Первый запуск вручную
-
-```sh
-bash /volume1/docker/jellyfin-tizen/jellyfin-tizen-updater.sh \
-    --tv 192.168.1.50 --server http://127.0.0.1:8096 \
-    --certs /volume1/docker/jellyfin-tizen/certs; echo "rc=$?"
-cat /volume1/docker/jellyfin-tizen/logs/updater.log
+```yaml
+services:
+  jellyfin-tizen-updater:
+    image: ghcr.io/jampirex/jellyfin-tizen-updater:latest
+    container_name: jellyfin-tizen-updater
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      TV_IP: "192.168.2.150"
+      JELLYFIN_SERVER: "http://127.0.0.1:8096"
+      CHECK_INTERVAL: "60"
+      TZ: "Europe/Moscow"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /volume1/docker/jellyfin-tizen:/volume1/docker/jellyfin-tizen
 ```
 
-- `--server` — адрес Jellyfin, видимый с NAS. По нему выбирается сборка той же версии web. Без `--server` берётся последний релиз Jellyfin Web.
-- Несколько телевизоров: `--tv 192.168.1.50 --tv 192.168.1.51`. Образ один на все ТВ.
-- Первая установка дольше обычной: один раз скачивается образ Tizen SDK (~2 ГБ), дальше он используется повторно.
+→ **Далее** → (Web Station не нужен) → **Готово**. Container Manager скачает образ и запустит контейнер `jellyfin-tizen-updater`.
 
-## 5. Планировщик задач DSM
+Почему так:
+- `network_mode: host` — ТВ принимает подключения только с IP хоста (NAS);
+- `/var/run/docker.sock` — апдейтер сам скачивает образ Tizen SDK и запускает SDK-контейнер для подписи и установки;
+- папка данных монтируется **по тому же пути**: SDK-контейнер запускает Docker самого NAS, и ему нужны пути NAS. Контейнер проверяет это при старте и подсказывает, если путь другой.
 
-**Панель управления → Планировщик задач → Создать → Запланированная задача → Пользовательский скрипт**
+Старую задачу в **Планировщике задач** удалите, если она была.
 
-| Вкладка | Поле | Значение |
-|---|---|---|
-| Общие | Задача | `Jellyfin Tizen updater` |
-| | Пользователь | **root** |
-| Расписание | Выполнять в следующие дни | Ежедневно |
-| | Время первого запуска | `00:00` |
-| | Частота | **Каждую минуту** |
-| | Время последнего запуска | `23:59` |
-| Настройки задачи | Уведомление по эл. почте | «только при ненормальном завершении скрипта» (по желанию) |
-| | Пользовательский скрипт | см. ниже |
+### Настройки (environment)
 
-```sh
-bash /volume1/docker/jellyfin-tizen/jellyfin-tizen-updater.sh --tv 192.168.1.50 --server http://127.0.0.1:8096 --certs /volume1/docker/jellyfin-tizen/certs
-```
+| Переменная | |
+|---|---|
+| `TV_IP` | адрес ТВ; несколько — через пробел или запятую (обязательно) |
+| `JELLYFIN_SERVER` | адрес Jellyfin, видимый с NAS: ставится сборка под его версию. Без него — последний релиз Jellyfin Web |
+| `CHECK_INTERVAL` | период проверки, секунд (по умолчанию 60) |
+| `TZ` | часовой пояс для логов |
+| `INSTALL_WHEN_VISIBLE` | `1` — ставить, даже если Jellyfin на экране (прервёт просмотр) |
+| `INSTALL_RETRY` | минут до повтора после ошибки (по умолчанию 30) |
+| `NOTIFY` | `0` — без уведомлений DSM |
+| `REMOVE_IMAGE` | `1` — удалять образ Tizen SDK после использования |
+| `CERT_PASSWORD` | пароль сертификата, если нет `certs/passwords.env` |
+| `WORK_DIR` | папка данных (по умолчанию `/volume1/docker/jellyfin-tizen`; монтировать по тому же пути) |
+| `REPO` | репозиторий со сборками (по умолчанию `JampireX/jellyfin-tizen`) |
 
-«Сохранять результаты вывода» не включайте: скрипт пишет собственный лог, только при изменениях.
+После изменения: **Проект → jellyfin-tizen-updater → Действие → Остановить**, поправить YAML, **Сборка** (Build), **Запустить**.
+
+## 3. Проверка
+
+- **Контейнер → jellyfin-tizen-updater → Журнал**: при старте строка `Jellyfin Tizen updater: TV …`, дальше — только изменения (`TV …: up to date`, `installing`, `installed`…). Те же записи в `jellyfin-tizen/logs/updater.log`, подробности установки — в `logs/install-<IP>-*.log`.
+- Уведомления: **Контейнер → jellyfin-tizen-updater → Терминал → Создать → bash** (или по SSH `docker exec -it jellyfin-tizen-updater bash`) и:
+  ```sh
+  updater --test-notify
+  ```
+  Должно прийти уведомление в DSM (колокольчик) и запись в **Центр журналов**.
+
+## Команды внутри контейнера
+
+Терминал контейнера (Container Manager) или `docker exec -it jellyfin-tizen-updater <команда>` по SSH:
+
+| Команда | |
+|---|---|
+| `updater` | проверить и установить сейчас (с выводом на экран) |
+| `updater --reinstall` | удалить с ТВ и поставить заново (после смены сертификата или если стоит версия из магазина) |
+| `updater --duid` | DUID телевизоров из `TV_IP` — для выпуска сертификата |
+| `updater --test-notify` | тестовое уведомление DSM |
+| `updater --help` | все параметры |
+
+Если в этот момент идёт плановая проверка, команда скажет `Another run is in progress` — повторите через минуту.
 
 ## Поведение
 
-- **Ничего лишнего каждую минуту**: запрос версии сервера и `build-info.env` (~300 байт). ТВ опрашивается только если на нём не та сборка; сборка скачивается только когда ТВ готов к установке.
-- **Установка** идёт только на включённый ТВ в режиме разработчика с IP хоста этого NAS. Пока Jellyfin на экране, установка ждёт, чтобы не прервать просмотр (`--install-when-visible` — ставить сразу). После установки приложение не запускается.
-- **Образ Tizen SDK** (~2 ГБ) скачивается при первой необходимости и остаётся на NAS, чтобы не качать его при каждом обновлении. Удалять его после каждого использования: `--remove-image`; удалить вручную: `docker rmi vitalets/tizen-webos-sdk:3.0`.
-- **Без лишних файлов**: сборка и подписанный пакет лежат во временной папке, контейнер запускается с `--rm`. Всё это убирается и при ошибке, и при прерывании. Если установка не удалась, в `install-*.log` попадает конец журнала Tizen CLI (без паролей).
-- **Повторы**: после неудачи следующая попытка для этого ТВ через 30 минут (`--install-retry`). Ошибка завершает скрипт с кодом 1, и DSM может прислать письмо.
-- **Один экземпляр**: пока идёт установка, следующие запуски сразу выходят.
-- **Версия приложения** = версия Jellyfin Web (например `12.4.0`). Её видно на сервере в **Панель → Устройства**.
+- **Каждую минуту** — только запрос версии сервера и `build-info.env`. ТВ опрашивается, только если на нём не та сборка; сборка скачивается, только когда ТВ готов к установке.
+- **Установка** — на включённый ТВ в режиме разработчика с IP хоста этого NAS. Пока Jellyfin на экране, установка ждёт. После установки приложение не запускается.
+- **Образ Tizen SDK** (`vitalets/tizen-webos-sdk:3.0`, ~2 ГБ) скачивается один раз и остаётся; SDK-контейнеры удаляются сразу после работы.
+- **Уведомления DSM** — при успешном обновлении и при первой ошибке установки новой сборки (повторы не уведомляют): в центр уведомлений DSM и в **Центр журналов**. Утилиты уведомлений есть только на самом NAS, поэтому апдейтер запускает их там через Docker коротким привилегированным контейнером (`nsenter`).
+- **Повторы** после ошибки — через 30 минут.
+
+## Обновление апдейтера
+
+GitHub публикует новый образ `ghcr.io/jampirex/jellyfin-tizen-updater:latest` при каждом изменении `tools/dsm`. Чтобы его получить: **Проект → jellyfin-tizen-updater → Действие → Остановить → Сборка (Build) → Запустить** (или **Образ** → `ghcr.io/jampirex/jellyfin-tizen-updater` → **Обновить**, если DSM показывает доступное обновление). По SSH:
+
+```sh
+sudo docker pull ghcr.io/jampirex/jellyfin-tizen-updater:latest
+cd /volume1/docker/jellyfin-tizen && sudo docker compose up -d
+```
+
+## Добавить телевизор
+
+1. На новом ТВ: режим разработчика, Host PC IP = IP NAS, перезагрузка.
+2. Временно добавьте его в `TV_IP` и выполните в контейнере `updater --duid`.
+3. На ПК: `python samsung-certificate.py --duid DUID` ([tools/certificate](../certificate/README.md)) → заменить в `certs/` файлы `distributor.p12` и `device-profile.xml`.
 
 ## Файлы на NAS
 
 ```
 /volume1/docker/jellyfin-tizen/
-├── jellyfin-tizen-updater.sh, lib/, container/   скрипты
+├── docker-compose.yml     проект Container Manager
 ├── certs/                 author.p12, distributor.p12, device-profile.xml, passwords.env
 ├── state/                 tv-<IP>.installed, *.status, *.failed
-└── logs/                  updater.log, install-<IP>-*.log (последние 10)
+├── logs/                  updater.log, install-<IP>-*.log (последние 10)
+└── .scripts/              скрипты для SDK-контейнера (создаются автоматически)
 ```
 
 ## Что делать, если…
 
-| В `logs/updater.log` | Что делать |
+| В журнале | Что делать |
 |---|---|
+| `No access to Docker: mount /var/run/docker.sock` | В YAML нет тома `/var/run/docker.sock:/var/run/docker.sock` |
+| `Mount … at the same path inside the container` | Том данных должен быть `/volume1/docker/jellyfin-tizen:/volume1/docker/jellyfin-tizen` |
 | `No build 'jellyfin-tizen-v12.4.1' in … releases` | Нет сборки под версию сервера: **Actions → Build → Run workflow** с `web-ref` = эта версия (или дождаться ежечасной проверки) |
 | `TV …: off or unreachable` | Норма, пока ТВ выключен: установка пройдёт после включения |
 | `Host PC IP is …, not this NAS` | На ТВ: Apps → `12345` → IP NAS, затем перезагрузить ТВ |
 | `Developer Mode is off` | Включить режим разработчика (сбрасывается после сброса ТВ и иногда после обновления прошивки) |
-| `installation failed` + `certificate` в `install-*.log` | Нужен сертификат Samsung с DUID этого ТВ. Если сертификат меняли, запустите один раз вручную с `--reinstall` |
-| `Author certificate not match` в `install-*.log` | На ТВ уже стоит Jellyfin с другим сертификатом (из магазина Samsung или прежней сборки): запустите один раз с `--reinstall` или удалите Jellyfin на ТВ (Приложения → Jellyfin → Удалить) |
+| `Author certificate not match` в `install-*.log` | На ТВ Jellyfin с другим сертификатом (из магазина или прежней сборки): `updater --reinstall` или удалить Jellyfin на ТВ |
+| `Invalid certificate chain` в `install-*.log` | Сертификат не содержит DUID этого ТВ: перевыпустить с его DUID |
 | `Can't download Docker image` | Нет интернета или места на диске |
-| Приложение удалили с ТВ | Удалите `state/tv-<IP>.installed` или запустите с `--reinstall` |
 
-Справка по параметрам: `bash jellyfin-tizen-updater.sh --help`.
+## Без Container Manager
 
-## Добавить телевизор
-
-1. На новом ТВ: режим разработчика, Host PC IP = IP NAS, перезагрузка.
-2. `bash jellyfin-tizen-updater.sh --tv IP_НОВОГО_ТВ --duid` → DUID.
-3. На ПК: `python samsung-certificate.py --duid DUID` (см. [tools/certificate](../certificate/README.md)) → заменить на NAS `distributor.p12` и `device-profile.xml`.
-4. Добавить `--tv IP_НОВОГО_ТВ` в задачу планировщика.
+Скрипт можно запускать и напрямую по SSH (от root), например из Планировщика задач: `bash jellyfin-tizen-updater.sh --tv IP --server http://127.0.0.1:8096 --certs /volume1/docker/jellyfin-tizen/certs`. Скачать скрипты: `curl -fsSL https://github.com/JampireX/jellyfin-tizen/archive/refs/heads/master.tar.gz | tar -xz --strip-components=3 jellyfin-tizen-master/tools/dsm`. Справка: `bash jellyfin-tizen-updater.sh --help`.

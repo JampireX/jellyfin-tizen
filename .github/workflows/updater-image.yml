@@ -1,0 +1,73 @@
+name: Updater Image
+
+# Builds the Docker image of the DSM updater (tools/dsm/docker) and publishes it to
+# ghcr.io/<owner>/jellyfin-tizen-updater (`latest` from the default branch, plus the commit).
+
+on:
+  push:
+    branches:
+      - '**'
+    paths:
+      - 'tools/dsm/**'
+      - '.github/workflows/updater-image.yml'
+  pull_request:
+    paths:
+      - 'tools/dsm/**'
+      - '.github/workflows/updater-image.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: Build image
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Image name
+      id: name
+      run: |
+        owner="${GITHUB_REPOSITORY_OWNER,,}"
+        echo "image=ghcr.io/$owner/jellyfin-tizen-updater" >> "$GITHUB_OUTPUT"
+        echo "publish=${{ github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}" >> "$GITHUB_OUTPUT"
+
+    - name: Setup Buildx
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+    - name: Login to GHCR
+      if: steps.name.outputs.publish == 'true'
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+
+    - name: Build and push
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: tools/dsm
+        file: tools/dsm/docker/Dockerfile
+        platforms: linux/amd64
+        load: ${{ steps.name.outputs.publish != 'true' }}
+        push: ${{ steps.name.outputs.publish == 'true' }}
+        tags: |
+          ${{ steps.name.outputs.image }}:latest
+          ${{ steps.name.outputs.image }}:${{ github.sha }}
+
+    - name: Smoke test
+      run: |
+        image="${{ steps.name.outputs.image }}:${{ github.sha }}"
+        [ "${{ steps.name.outputs.publish }}" != true ] || docker pull -q "$image"
+        docker run --rm --entrypoint updater "$image" --help | head -3
+        docker run --rm --entrypoint sh "$image" -c 'for t in bash curl docker nsenter ip awk find tar; do command -v $t >/dev/null || { echo "missing $t"; exit 1; }; done; echo tools ok'
+        # Without TV_IP the entrypoint explains the setup and fails
+        ! docker run --rm -e JELLYFIN_TIZEN_ERROR_DELAY=0 "$image" 2> err.txt
+        grep -q 'Set TV_IP' err.txt
