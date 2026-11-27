@@ -17,13 +17,21 @@ say() {
     [ "$INTERACTIVE" != 1 ] || echo "$*" >&2
 }
 
-# Append a timestamped line to $LOG (or stdout if $LOG is not set), and show it on a terminal
+# Append a timestamped line to $LOG (or stdout if $LOG is not set), and show it on a terminal.
+# In the Docker image (JELLYFIN_TIZEN_LOG_STDOUT=1) it also goes to the container log.
 log() {
+    local line
+    line="[$(date '+%F %T')] $*"
+
     if [ -n "${LOG:-}" ]; then
-        echo "[$(date '+%F %T')] $*" >> "$LOG"
-        say "$*"
+        echo "$line" >> "$LOG"
+        if [ "${JELLYFIN_TIZEN_LOG_STDOUT:-0}" = 1 ] && [ "$INTERACTIVE" != 1 ]; then
+            echo "$line"
+        else
+            say "$*"
+        fi
     else
-        echo "[$(date '+%F %T')] $*"
+        echo "$line"
     fi
 }
 

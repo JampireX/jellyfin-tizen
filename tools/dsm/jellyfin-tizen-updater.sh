@@ -28,16 +28,20 @@
 #   --reinstall             Uninstall first and install even if up to date (after a certificate change)
 #   --remove-image          Remove the Tizen SDK Docker image after use (it's downloaded again next time)
 #   --duid                  Only print the DUID of each --tv (for the Samsung certificate) and exit
+#   --no-notify             Don't send DSM notifications (sent on a successful update and on the first
+#                           failure of a build: notification center and Log Center)
+#   --test-notify           Only send a test DSM notification and exit
 #
 # Force reinstall to a TV: delete <work>/state/tv-<IP>.installed (or run once with --reinstall).
 
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CONTAINER_DIR="$SCRIPT_DIR/container"
+# The Docker image of the updater copies them to a path the Docker daemon of the NAS can mount
+CONTAINER_DIR="${JELLYFIN_TIZEN_CONTAINER_DIR:-$SCRIPT_DIR/container}"
 
-for lib in common state release tv certs docker; do
-    if [ ! -f "$SCRIPT_DIR/lib/$lib.sh" ] || [ ! -f "$CONTAINER_DIR/install.sh" ]; then
+for lib in common state release tv certs docker notify; do
+    if [ ! -f "$SCRIPT_DIR/lib/$lib.sh" ] || [ ! -f "$SCRIPT_DIR/container/install.sh" ]; then
         echo "ERROR: $SCRIPT_DIR/lib/$lib.sh or container/ not found: copy the whole tools/dsm directory, e.g." >&2
         echo "  cd $SCRIPT_DIR && curl -fsSL https://github.com/JampireX/jellyfin-tizen/archive/refs/heads/master.tar.gz | tar -xz --strip-components=3 jellyfin-tizen-master/tools/dsm" >&2
         exit 1
@@ -58,9 +62,11 @@ INSTALL_WHEN_VISIBLE=0
 REINSTALL=0
 REMOVE_IMAGE=0
 PRINT_DUID=0
+NOTIFY=1
+TEST_NOTIFY=0
 
 usage() {
-    sed -n '3,33p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,36p' "$0" | sed 's/^# \{0,1\}//'
     exit "${1:-0}"
 }
 
@@ -78,10 +84,22 @@ while [ $# -gt 0 ]; do
         --remove-image) REMOVE_IMAGE=1; shift ;;
         --keep-image) shift ;; # the default now
         --duid) PRINT_DUID=1; shift ;;
+        --no-notify) NOTIFY=0; shift ;;
+        --test-notify) TEST_NOTIFY=1; shift ;;
         -h|--help) usage 0 ;;
         *) echo "Unknown option: $1" >&2; usage 1 ;;
     esac
 done
+
+if [ "$TEST_NOTIFY" = 1 ]; then
+    channels="$(notify_channels)"
+    [ -n "$channels" ] || die "No DSM notification tools found (synodsmnotify, synologset1): is this a Synology NAS?"
+    NOTIFY=1 notify info "Test notification: DSM notifications of the Jellyfin Tizen updater work"
+    echo "Sent a test notification to:"
+    echo "$channels" | sed 's/^/  - /'
+    echo "Check the notification bell in DSM and Log Center -> Logs (it may take a few seconds)."
+    exit 0
+fi
 
 [ ${#TVS[@]} -gt 0 ] || usage 1
 
@@ -210,6 +228,7 @@ fi
 fail_all() {
     local ip
     for ip in "${READY[@]}"; do
+        failed_before "tv-$ip" "$BUILD_ID" || notify err "Update of TV $ip to $APP_VERSION failed: $1"
         record_failure "tv-$ip" "$BUILD_ID"
         set_status "tv-$ip" "ERROR: TV $ip: $1 (retry in $INSTALL_RETRY min)"
     done
@@ -236,7 +255,9 @@ for ip in "${READY[@]}"; do
         set_installed_build "$ip" "$BUILD_ID"
         clear_failure "$key"
         set_status "$key" "TV $ip: installed app version $APP_VERSION"
+        notify info "Jellyfin $APP_VERSION installed on TV $ip ($RELEASE, $(env_value TIZEN_ID "$INFO" | cut -c1-7))"
     else
+        failed_before "$key" "$BUILD_ID" || notify err "Update of TV $ip to $APP_VERSION failed, see $install_log"
         record_failure "$key" "$BUILD_ID"
         set_status "$key" "ERROR: TV $ip: installation failed (retry in $INSTALL_RETRY min), see $install_log"
         echo "Jellyfin Tizen installation to $ip failed, see $install_log" >&2

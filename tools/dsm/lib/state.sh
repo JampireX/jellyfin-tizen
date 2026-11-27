@@ -75,6 +75,14 @@ recently_failed() {
     [ "$id" = "$2" ] && [ $(( $(date +%s) - time )) -lt $(( $3 * 60 )) ]
 }
 
+# Returns 0 if a failure of build `id` for `key` was ever recorded (to notify only once per build)
+failed_before() {
+    local id time
+    [ -f "$STATE_DIR/$1.failed" ] || return 1
+    read -r id time < "$STATE_DIR/$1.failed" || return 1
+    [ "$id" = "$2" ]
+}
+
 installed_build() {
     cat "$STATE_DIR/tv-$1.installed" 2>/dev/null || true
 }

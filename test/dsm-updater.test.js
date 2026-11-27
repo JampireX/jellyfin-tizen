@@ -77,6 +77,7 @@ case "$1" in
     rmi) rm -f "${fake}/image" ;;
     rm) exit 0 ;;
     run)
+        case "$*" in *"--pid=host"*) echo "LEVEL=$LEVEL TITLE=$TITLE MESSAGE=$MESSAGE ARGS=$*" >> "${fake}/host-notify.log"; exit 0 ;; esac
         ip="" pkg=""
         for a in "$@"; do
             case "$a" in TV_IP=*) ip="\${a#TV_IP=}" ;; *:/work/package:ro) pkg="\${a%:/work/package:ro}" ;; esac
@@ -89,8 +90,15 @@ case "$1" in
 esac`);
     fakeBin(bin, 'uname', '[ "$1" = -m ] && echo x86_64 || /bin/uname "$@"');
 
+    // Fake DSM notification tools (only on PATH with ctx.withDsmTools())
+    const dsmBin = path.join(dir, 'dsm-bin');
+    fakeBin(dsmBin, 'synodsmnotify', `echo "$*" >> "${fake}/synodsmnotify.log"`);
+    fakeBin(dsmBin, 'synologset1', `echo "$*" >> "${fake}/synologset1.log"`);
+
     const ctx = {
-        dir, work, fake, state, requests,
+        dir, work, fake, state, requests, bin, dsmBin,
+        notifications: () => readLines(path.join(fake, 'synodsmnotify.log')),
+        logEntries: () => readLines(path.join(fake, 'synologset1.log')),
         dockerCalls: () => readLines(path.join(fake, 'docker.log')),
         log: () => readLines(path.join(work, 'logs', 'updater.log')),
         tarballRequests: () => requests.filter(r => r.url.endsWith('.tar.gz')).length,
@@ -465,4 +473,79 @@ test('--reinstall fails if a TV is not ready', async t => {
     assert.strictEqual(r.code, 1);
     assert.match(r.stderr, /Not installed to 1 TV\(s\)/);
     assert.deepStrictEqual(ctx.dockerCalls(), []);
+});
+
+// DSM notifications
+
+const dsm = ctx => ({ env: { PATH: `${ctx.dsmBin}:${ctx.bin}:${process.env.PATH}` } });
+
+test('a successful update sends one DSM notification and a Log Center entry', async t => {
+    const ctx = await setup(t);
+
+    assert.strictEqual((await ctx.run(dsm(ctx))).code, 0);
+    assert.deepStrictEqual(ctx.notifications(), ['@administrators Jellyfin Tizen Jellyfin 12.4.0 installed on TV 127.0.0.1 (jellyfin-tizen-v12.4, tizen1)']);
+    assert.deepStrictEqual(ctx.logEntries(), ['sys info 0x11100000 Jellyfin Tizen: Jellyfin 12.4.0 installed on TV 127.0.0.1 (jellyfin-tizen-v12.4, tizen1)']);
+
+    assert.strictEqual((await ctx.run(dsm(ctx))).code, 0);
+    assert.strictEqual(ctx.notifications().length, 1, 'nothing new: no notification');
+});
+
+test('a failed update notifies once per build, not on every retry', async t => {
+    const ctx = await setup(t);
+    fs.writeFileSync(path.join(ctx.fake, `run-rc-${TV1}`), '1');
+
+    assert.strictEqual((await ctx.run(dsm(ctx))).code, 1);
+    assert.strictEqual(ctx.notifications().length, 1);
+    assert.match(ctx.notifications()[0], /Update of TV 127\.0\.0\.1 to 12\.4\.0 failed, see .*install-127\.0\.0\.1-/);
+    assert.match(ctx.logEntries()[0], /^sys err 0x11100000 /);
+
+    assert.strictEqual((await ctx.run(dsm(ctx), '--install-retry', '0')).code, 1, 'retried and failed again');
+    assert.strictEqual(ctx.notifications().length, 1, 'no second notification for the same build');
+
+    ctx.state.releases['jellyfin-tizen-v12.4'] = makeRelease(ctx.dir, 'tizen2');
+    assert.strictEqual((await ctx.run(dsm(ctx))).code, 1);
+    assert.strictEqual(ctx.notifications().length, 2, 'a new build failing notifies again');
+});
+
+test('--no-notify sends nothing', async t => {
+    const ctx = await setup(t);
+    assert.strictEqual((await ctx.run(dsm(ctx), '--no-notify')).code, 0);
+    assert.deepStrictEqual(ctx.notifications(), []);
+    assert.deepStrictEqual(ctx.logEntries(), []);
+});
+
+test('--test-notify sends a test notification and names the channels', async t => {
+    const ctx = await setup(t);
+    let r = await ctx.run(dsm(ctx), '--test-notify');
+    assert.strictEqual(r.code, 0, r.stderr);
+    assert.match(r.stdout, /notification center \(synodsmnotify\)/);
+    assert.match(r.stdout, /Log Center \(synologset1\)/);
+    assert.match(ctx.notifications()[0], /Test notification/);
+    assert.strictEqual(ctx.requests.length, 0, 'nothing else is done');
+
+    r = await ctx.run('--test-notify');
+    assert.strictEqual(r.code, 1, 'no DSM tools here');
+    assert.match(r.stderr, /No DSM notification tools found/);
+});
+
+test('in the Docker image, notifications run on the NAS through Docker', async t => {
+    const ctx = await setup(t);
+    const r = await ctx.run({ env: { JELLYFIN_TIZEN_SELF_IMAGE: 'sha256:self' } });
+
+    assert.strictEqual(r.code, 0, r.stderr);
+    // One record per call (the sh -c script spans several lines)
+    const lines = fs.readFileSync(path.join(ctx.fake, 'host-notify.log'), 'utf8').split(/^(?=LEVEL=)/m).filter(Boolean);
+    assert.strictEqual(lines.length, 1);
+    assert.match(lines[0], /^LEVEL=info TITLE=Jellyfin Tizen MESSAGE=Jellyfin 12\.4\.0 installed on TV 127\.0\.0\.1 /);
+    assert.match(lines[0], /ARGS=run --rm --privileged --pid=host --network=none -e LEVEL -e TITLE -e MESSAGE sha256:self nsenter -t 1 -m -u -i -n -p -- \/bin\/sh -c /);
+    assert.doesNotMatch(lines[0].split('ARGS=')[1], /installed on TV/, 'the message is passed in the environment, not as an argument');
+});
+
+test('the container scripts can come from another directory (Docker image)', async t => {
+    const ctx = await setup(t);
+    const scripts = path.join(ctx.dir, 'scripts', 'container');
+    const r = await ctx.run({ env: { JELLYFIN_TIZEN_CONTAINER_DIR: scripts } });
+
+    assert.strictEqual(r.code, 0, r.stderr);
+    assert.ok(ctx.dockerCalls().some(c => c.startsWith('docker run ') && c.includes(` -v ${scripts}:/scripts:ro `)));
 });
