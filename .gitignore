@@ -4,3 +4,9 @@ www
 !.github/
 !.gitignore
 node_modules
+__pycache__
+
+# Certificates (keys and passwords) created by tools/certificate
+jellyfin-tizen-certs/
+*.p12
+passwords.env

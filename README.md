@@ -102,6 +102,8 @@ The `Build` workflow builds the app on every push. Builds of the default branch 
 
 To keep TVs up to date automatically from a Synology NAS, see [tools/dsm](tools/dsm/README.md).
 
+To create a Samsung certificate without Tizen Studio, see [tools/certificate](tools/certificate/README.md).
+
 ## Deployment
 
 ### Deploy to Emulator

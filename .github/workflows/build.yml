@@ -117,6 +117,17 @@ jobs:
       working-directory: jellyfin-tizen
       run: npm test
 
+    - name: Setup Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.x'
+
+    - name: Test certificate tool
+      working-directory: jellyfin-tizen
+      run: |
+        python -m pip install --quiet cryptography
+        python -m unittest discover -s test/certificate -p 'test_*.py'
+
     - name: Package
       working-directory: jellyfin-tizen
       env:
