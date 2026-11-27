@@ -98,13 +98,16 @@ esac`);
             requests.length = 0;
             fs.rmSync(path.join(fake, 'docker.log'), { force: true });
         },
+        // run('--opt', ...) or run({ env }, '--opt', ...)
         run(...args) {
+            const options = typeof args[0] === 'object' ? args.shift() : {};
             return run('bash', [UPDATER, '--tv', TV1, '--server', `http://127.0.0.1:${port}`, '--work', work, ...args], {
                 env: {
                     PATH: `${bin}:${process.env.PATH}`,
                     JELLYFIN_TIZEN_ALLOW_NON_ROOT: '1',
                     JELLYFIN_TIZEN_TV_API_PORT: String(port),
-                    JELLYFIN_TIZEN_RELEASES_URL: `http://127.0.0.1:${port}/dl`
+                    JELLYFIN_TIZEN_RELEASES_URL: `http://127.0.0.1:${port}/dl`,
+                    ...options.env
                 }
             });
         }
@@ -428,4 +431,38 @@ test('only the updater copied, without lib/ and container/: fails at once with a
     assert.match(r.stderr, /tar -xz --strip-components=3 jellyfin-tizen-master\/tools\/dsm/);
     assert.doesNotMatch(r.stderr, /command not found/);
     assert.deepStrictEqual(fs.readdirSync(dir), ['jellyfin-tizen-updater.sh'], 'nothing created');
+});
+
+test('a manual run shows what happens; the scheduled run stays quiet', async t => {
+    const ctx = await setup(t);
+    ctx.state.tvs[TV1] = { off: true };
+
+    let r = await ctx.run();
+    assert.strictEqual(r.code, 0);
+    assert.strictEqual(r.stderr, '', 'nothing on stderr without a terminal');
+
+    r = await ctx.run({ env: { JELLYFIN_TIZEN_INTERACTIVE: '1' } });
+    assert.strictEqual(r.code, 0);
+    assert.match(r.stderr, /TV 127\.0\.0\.1: off or unreachable, update to 12\.4\.0 is pending/, 'shown even if unchanged');
+    assert.match(r.stderr, /Build: jellyfin-tizen-v12\.4/);
+});
+
+test('a manual run says when another run holds the lock', async t => {
+    const ctx = await setup(t);
+    fs.mkdirSync(path.join(ctx.work, 'state', 'updater.lock'), { recursive: true });
+    fs.writeFileSync(path.join(ctx.work, 'state', 'updater.lock', 'pid'), String(process.pid));
+
+    const r = await ctx.run({ env: { JELLYFIN_TIZEN_INTERACTIVE: '1' } });
+    assert.strictEqual(r.code, 0);
+    assert.match(r.stderr, new RegExp(`Another run is in progress \\(PID ${process.pid}\\)`));
+});
+
+test('--reinstall fails if a TV is not ready', async t => {
+    const ctx = await setup(t);
+    ctx.state.tvs[TV1] = { off: true };
+
+    const r = await ctx.run('--reinstall');
+    assert.strictEqual(r.code, 1);
+    assert.match(r.stderr, /Not installed to 1 TV\(s\)/);
+    assert.deepStrictEqual(ctx.dockerCalls(), []);
 });

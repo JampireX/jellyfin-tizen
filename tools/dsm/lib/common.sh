@@ -5,10 +5,23 @@
 export PATH="$PATH:/usr/local/bin:/usr/syno/bin"
 export LC_ALL=C
 
-# Append a timestamped line to $LOG (or stdout if $LOG is not set)
+# Run from a terminal (not from the Task Scheduler): show what happens. The override is for tests only.
+if [ -t 2 ] || [ "${JELLYFIN_TIZEN_INTERACTIVE:-0}" = 1 ]; then
+    INTERACTIVE=1
+else
+    INTERACTIVE=0
+fi
+
+# Show a message on the terminal of a manual run
+say() {
+    [ "$INTERACTIVE" != 1 ] || echo "$*" >&2
+}
+
+# Append a timestamped line to $LOG (or stdout if $LOG is not set), and show it on a terminal
 log() {
     if [ -n "${LOG:-}" ]; then
         echo "[$(date '+%F %T')] $*" >> "$LOG"
+        say "$*"
     else
         echo "[$(date '+%F %T')] $*"
     fi

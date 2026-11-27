@@ -45,13 +45,15 @@ prune_logs() {
     done
 }
 
-# Log `message` only if the status of `key` changed
+# Log `message` only if the status of `key` changed (a manual run shows it anyway)
 set_status() {
     local file="$STATE_DIR/$1.status"
 
     if [ "$(cat "$file" 2>/dev/null)" != "$2" ]; then
         printf '%s\n' "$2" > "$file"
         log "$2"
+    else
+        say "$2"
     fi
 }
 

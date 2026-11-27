@@ -101,7 +101,10 @@ LOG="$LOG_DIR/updater.log"
 
 mkdir -p "$STATE_DIR" "$LOG_DIR" || die "Can't create $WORK_DIR"
 
-lock_acquire || exit 0
+if ! lock_acquire; then
+    say "Another run is in progress (PID $(cat "$STATE_DIR/updater.lock/pid" 2>/dev/null)), e.g. the scheduled task: try again in a minute"
+    exit 0
+fi
 
 TMP="$(mktemp -d "$WORK_DIR/.tmp.XXXXXX")" || die "Can't create a temporary directory in $WORK_DIR"
 
@@ -170,6 +173,7 @@ set_status release "Build: $RELEASE ($(env_value TIZEN_ID "$INFO" | cut -c1-7)),
 # 2. TVs to update
 
 READY=()
+NOT_READY=0
 
 for ip in "${TVS[@]}"; do
     key="tv-$ip"
@@ -180,16 +184,24 @@ for ip in "${TVS[@]}"; do
     fi
 
     if [ "$REINSTALL" != 1 ] && recently_failed "$key" "$BUILD_ID" "$INSTALL_RETRY"; then
+        say "TV $ip: the last installation of this build failed, next try within $INSTALL_RETRY min (or run with --reinstall)"
         continue
     fi
 
     if ! tv_ready "$ip" "$APP_ID"; then
         set_status "$key" "TV $ip: $TV_STATUS, update to $APP_VERSION is pending"
+        NOT_READY=$((NOT_READY + 1))
         continue
     fi
 
     READY+=("$ip")
 done
+
+# --reinstall is a manual request to install now: a TV that isn't ready is an error
+if [ "$REINSTALL" = 1 ] && [ "$NOT_READY" -gt 0 ]; then
+    echo "Not installed to $NOT_READY TV(s): see the reason above or in $LOG" >&2
+    [ ${#READY[@]} -gt 0 ] || exit 1
+fi
 
 [ ${#READY[@]} -gt 0 ] || exit 0
 
@@ -213,6 +225,7 @@ download_package "$TMP/package" || fail_all "Download of $RELEASE failed"
 docker_prepare || fail_all "$DOCKER_ERROR"
 
 RC=0
+[ "$REINSTALL" != 1 ] || [ "$NOT_READY" = 0 ] || RC=1
 
 for ip in "${READY[@]}"; do
     key="tv-$ip"
