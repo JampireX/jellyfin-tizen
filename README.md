@@ -11,14 +11,16 @@ This is a fork of [jellyfin/jellyfin-tizen](https://github.com/jellyfin/jellyfin
 
 ## What's Different
 
-**App** (`tizen.js`, the adapter between Jellyfin Web and the TV):
+**App** (`tizen/`, the adapter between Jellyfin Web and the TV):
 * Builds with Jellyfin Web 12 (Jellyfin 12 disables the legacy authorization older web clients use).
-* Finds Jellyfin servers on the local network: the Add Server page lists them, and the first start connects to one.
-* Doesn't hang on the splash screen if a TV API doesn't answer.
-* Remote: media keys registered in one batch (unsupported keys are skipped), the separate Pause key works.
-* Turns off the TV screensaver during playback, pauses when the app is hidden and reloads stale content after a long standby.
-* Normal UI size on 8K TVs, real panel resolution for the device profile, no HDR claimed on TVs without HDR.
-* Opens external links in the TV browser, reports the TV model as the device name.
+* **AVPlay player**: video and music on the native player of the TV, for TVs whose HTML5 player fails (2025 TVs with Tizen 9) and for formats it doesn't play (FLAC). Used automatically on Tizen 9+, selectable in *Settings → Client Settings*. Subtitles are drawn over the video from text; image subtitles are burnt in by the server.
+* **Device profile from the TV**: codecs the TV says it can't decode (e.g. AV1) are transcoded instead of failing, videos are limited to what the panel decodes (1080p, 4K, 8K), no HDR on TVs without HDR.
+* **Logs**: after a playback error the recent log is sent to the server (*Dashboard → Logs*), and by hand from *Client Settings*. Access tokens are hidden.
+* **Remote**: media keys registered in one batch (unsupported keys are skipped), the separate Pause key works. During video: red - subtitles, green - audio track, yellow - playback info, blue - aspect ratio, 0-9 - jump to 0-90 %, Channel up/down - next/previous episode.
+* Finds Jellyfin servers on the local network (HTTP 8096, HTTPS 8920, base URL `/jellyfin`, also the subnets of known servers): the Add Server page lists them, and the first start connects to one.
+* Turns off the TV screensaver during playback; on OLED TVs turns on the Jellyfin logo screensaver for users who have none.
+* Pauses when the app is hidden; after a standby refreshes the page in place (15 min+) or reloads the app (6 h+).
+* Doesn't hang on the splash screen if a TV API doesn't answer. Normal UI size on 8K TVs. Opens external links in the TV browser, reports the TV model as the device name.
 
 **Build:** a dependency-free gulp build (CSP allows `blob:` for subtitle workers), clear errors for a missing or unsupported Jellyfin Web, tests (`npm test`).
 
@@ -60,7 +62,7 @@ The `Build` workflow builds the app on every push. Builds of the default branch,
 * `jellyfin-tizen.tar.gz`: the unsigned app files (sign them with your certificate);
 * `build-info.env`: Jellyfin Web version and commit, app commit, app id and version.
 
-The app version follows Jellyfin Web (e.g. `12.4.0`). For another Jellyfin Web version: **Actions → Build → Run workflow**, `web-ref` = e.g. `v10.11.11`.
+The app version is `<Jellyfin Web major>.<minor>.<build>` (e.g. `12.4.140`), where the build number is the number of commits up to the app change, so every build has its own, higher version. For another Jellyfin Web version: **Actions → Build → Run workflow**, `web-ref` = e.g. `v10.11.11`.
 
 The `Updater Image` workflow publishes the NAS updater as `ghcr.io/jampirex/jellyfin-tizen-updater`.
 
@@ -188,14 +190,14 @@ tizen package -t wgt -o . -- .buildResult
 
 ```sh
 npm ci --ignore-scripts   # dependencies without building www/
-npm test                  # build, tizen.js (jsdom), packaging and NAS scripts
+npm test                  # build, adapter (jsdom with a fake TV), packaging and NAS scripts
 python -m pip install cryptography
 python -m unittest discover -s test/certificate -p 'test_*.py'   # certificate tool
 ```
 
 | Path | |
 |------|---|
-| `tizen.js` | adapter between Jellyfin Web and the TV (`NativeShell`); plain ES5 for old TVs |
+| `tizen/` | adapter between Jellyfin Web and the TV, plain ES5 for old TVs; modules loaded in the order of `modules.json`: `core` (shared helpers), `log`, `device`, `profile`, `discovery`, `keys`, `screensaver`, `lifecycle`, `avplay` (player plugin), `settings` (client settings), `ui`, `shell` (`NativeShell`) |
 | `gulpfile.js` | prepares `www/` from Jellyfin Web |
 | `config.xml` | Tizen app manifest |
 | `tools/package.sh` | stages the app files and `build-info.env` (CI and NAS) |
@@ -206,5 +208,6 @@ python -m unittest discover -s test/certificate -p 'test_*.py'   # certificate t
 
 ## Known Issues
 
-* Playback can hang on some 2025 TVs (Tizen 9) after firmware updates: their HTML5 media pipeline doesn't decode some formats ([#424](https://github.com/jellyfin/jellyfin-tizen/issues/424), [#436](https://github.com/jellyfin/jellyfin-tizen/issues/436)). A player based on Samsung AVPlay is not implemented yet.
-* Server discovery probes only port 8096 in the TV's /24 subnet: servers behind a reverse proxy, on another port or with a base URL must be entered by hand.
+* The AVPlay player is new and tested with a simulated TV only. With AVPlay: subtitles lose ASS styling (plain text), image subtitles (PGS) are burnt in by the server, playback speed is 1x only. If something doesn't work, switch the player to HTML5 in *Client Settings* and send the log from there.
+* Playback can hang on some 2025 TVs (Tizen 9) after firmware updates with the HTML5 player ([#424](https://github.com/jellyfin/jellyfin-tizen/issues/424), [#436](https://github.com/jellyfin/jellyfin-tizen/issues/436)): the AVPlay player is meant for them.
+* Server discovery doesn't find servers behind a reverse proxy on ports 80/443 or on other ports: enter them by hand.
