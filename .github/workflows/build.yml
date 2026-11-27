@@ -36,9 +36,24 @@ jobs:
     outputs:
       web-ref: ${{ steps.web.outputs.ref }}
       tag: ${{ steps.web.outputs.tag }}
+      app: ${{ steps.app.outputs.commit }}
       skip: ${{ steps.check.outputs.skip }}
 
     steps:
+    - name: Checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+
+    # The build is identified by the last commit that changed the app, so that commits of docs, tests or tools
+    # don't make TVs reinstall the same app
+    - name: App revision
+      id: app
+      run: |
+        commit="$(git log -1 --format=%H -- tizen.js config.xml index.html icon.png LICENSE gulpfile.js package.json package-lock.json tools/package.sh)"
+        echo "App revision: $commit"
+        echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
     - name: Resolve Jellyfin Web version
       id: web
       env:
@@ -62,10 +77,11 @@ jobs:
         GH_TOKEN: ${{ github.token }}
         TAG: ${{ steps.web.outputs.tag }}
         WEB_SHA: ${{ steps.web.outputs.sha }}
+        APP: ${{ steps.app.outputs.commit }}
       run: |
         skip=false
         if gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p build-info.env -O build-info.env 2>/dev/null \
-            && grep -qx "WEB_SHA=$WEB_SHA" build-info.env && grep -qx "TIZEN_ID=$GITHUB_SHA" build-info.env; then
+            && grep -qx "WEB_SHA=$WEB_SHA" build-info.env && grep -qx "TIZEN_ID=$APP" build-info.env; then
           echo "Already published: $TAG"
           skip=true
         fi
@@ -132,7 +148,7 @@ jobs:
       working-directory: jellyfin-tizen
       env:
         WEB_REF: ${{ needs.prepare.outputs.web-ref }}
-        TIZEN_ID: ${{ github.sha }}
+        TIZEN_ID: ${{ needs.prepare.outputs.app }}
       run: |
         bash tools/package.sh ../jellyfin-web "$RUNNER_TEMP/out"
         tar -czf "$RUNNER_TEMP/out/jellyfin-tizen.tar.gz" -C "$RUNNER_TEMP/out/package" .
@@ -178,5 +194,5 @@ jobs:
         gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --cleanup-tag -y 2>/dev/null || true
         gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
           --title "Jellyfin Tizen (Jellyfin Web $WEB_REF)" \
-          --notes "$(printf 'Unsigned build of %s with Jellyfin Web `%s`.\n\n```\n%s\n```\n' "$GITHUB_SHA" "$WEB_REF" "$(cat build-info.env)")" \
+          --notes "$(printf 'Unsigned build with Jellyfin Web `%s`.\n\n```\n%s\n```\n' "$WEB_REF" "$(cat build-info.env)")" \
           jellyfin-tizen.tar.gz build-info.env
