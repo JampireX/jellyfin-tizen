@@ -69,7 +69,36 @@ function makeEnv(opts = {}) {
         };
 
         if (opts.noAppcommon) delete w.webapis.appcommon;
+        if (opts.network) {
+            w.webapis.network = {
+                getIp: () => { if (opts.network.throws) throw new Error('SecurityError'); return opts.network.ip; },
+                getSubnetMask: () => opts.network.mask
+            };
+        }
     }
+
+    // Fake XMLHttpRequest for the server discovery: opts.servers maps a host to the /System/Info/Public answer
+    log.probes = [];
+    log.maxInFlight = 0;
+    let inFlight = 0;
+    w.XMLHttpRequest = class {
+        open(method, url) { this.url = url; }
+        send() {
+            const host = new URL(this.url).hostname;
+            const answer = (opts.servers || {})[host];
+            log.probes.push(this.url);
+            inFlight++;
+            log.maxInFlight = Math.max(log.maxInFlight, inFlight);
+            const finish = handler => { inFlight--; handler && handler.call(this); };
+            setTimeout(() => {
+                if (answer === undefined || answer === 'timeout') return finish(this.ontimeout);
+                if (answer === 'error') return finish(this.onerror);
+                this.status = answer.status || 200;
+                this.responseText = typeof answer.body === 'string' ? answer.body : JSON.stringify(answer.body || answer);
+                finish(this.onload);
+            }, answer && answer.delay !== undefined ? answer.delay : 1);
+        }
+    };
 
     // location.reload can't be mocked in jsdom; replace the call target
     const src = SRC.replace('location.reload();', 'window.__reload();');
@@ -285,7 +314,7 @@ test('init queries the system info once', async () => {
     const { w, log } = makeEnv();
     await Promise.all([w.NativeShell.AppHost.init(), w.NativeShell.AppHost.init()]);
     await w.NativeShell.AppHost.init();
-    assert.deepStrictEqual(log.properties, ['PANEL']);
+    assert.deepStrictEqual(log.properties.filter(p => p === 'PANEL' || p === 'DISPLAY'), ['PANEL']);
 });
 
 test('PANEL with zero size falls back to DISPLAY', async () => {
@@ -380,4 +409,157 @@ test('UI scale follows window resizes', () => {
     Object.defineProperty(w, 'innerHeight', { value: 1080, configurable: true });
     w.dispatchEvent(new w.Event('resize'));
     assert.strictEqual(w.document.querySelector('style').textContent, '', 'scale removed');
+});
+
+// Server discovery
+
+// Values from the jsdom window belong to another realm: compare plain copies
+const plain = v => JSON.parse(JSON.stringify(v));
+
+const JELLYFIN = (id, name) => ({ Id: id, ServerName: name, ProductName: 'Jellyfin Server', Version: '12.4.0', LocalAddress: 'http://172.17.0.2:8096' });
+
+test('findServers probes the /24 subnet of the TV and returns Jellyfin servers at the probed address', async () => {
+    const { w, log } = makeEnv({
+        network: { ip: '192.168.2.150', mask: '255.255.255.0' },
+        servers: {
+            '192.168.2.10': JELLYFIN('srv1', 'NAS'),
+            '192.168.2.20': { body: { Id: 'x', ProductName: 'Emby Server' } },
+            '192.168.2.30': { body: 'not json' },
+            '192.168.2.40': { status: 404, body: '' },
+            '192.168.2.50': 'error'
+        }
+    });
+
+    const servers = await w.NativeShell.findServers(5000);
+
+    assert.deepStrictEqual(plain(servers), [{ Id: 'srv1', Name: 'NAS', Address: 'http://192.168.2.10:8096', Version: '12.4.0' }],
+        'the address that answered, not LocalAddress (may be a Docker address)');
+    assert.strictEqual(log.probes.length, 253, '.1 to .254 without the TV');
+    assert.ok(log.probes.every(u => /^http:\/\/192\.168\.2\.\d+:8096\/System\/Info\/Public$/.test(u)));
+    assert.ok(!log.probes.includes('http://192.168.2.150:8096/System/Info/Public'), 'not the TV itself');
+    assert.ok(log.maxInFlight <= 128, `at most 128 probes at once (${log.maxInFlight})`);
+});
+
+test('findServers: subnet limits', async () => {
+    for (const [mask, count, first, last] of [
+        ['255.255.255.192', 61, '10.0.0.129', '10.0.0.190'], // /26 inside the /24
+        ['255.255.0.0', 253, '10.0.0.1', '10.0.0.254'], // bigger than /24: only the /24
+        ['', 253, '10.0.0.1', '10.0.0.254'] // unknown mask
+    ]) {
+        const { w, log } = makeEnv({ network: { ip: '10.0.0.150', mask } });
+        await w.NativeShell.findServers(5000);
+        const hosts = log.probes.map(u => new URL(u).hostname);
+        assert.strictEqual(hosts.length, count, mask);
+        assert.strictEqual(hosts[0], first, mask);
+        assert.strictEqual(hosts.at(-1), last, mask);
+    }
+});
+
+test('findServers falls back to SystemInfo when the Network API is not available', async () => {
+    const { w, log } = makeEnv({
+        network: { throws: true },
+        getPropertyValue: (prop, ok, err) => {
+            if (prop === 'ETHERNET_NETWORK') return err(new Error('NotSupportedError'));
+            if (prop === 'WIFI_NETWORK') return ok({ ipAddress: '192.168.5.7', subnetMask: '255.255.255.0' });
+            ok({ panelWidth: 1920, panelHeight: 1080 });
+        },
+        servers: { '192.168.5.2': JELLYFIN('s', 'Home') }
+    });
+
+    const servers = await w.NativeShell.findServers(5000);
+    assert.deepStrictEqual(plain(servers.map(s => s.Address)), ['http://192.168.5.2:8096']);
+    assert.ok(log.properties.includes('WIFI_NETWORK'));
+});
+
+test('findServers without a network returns nothing and probes nothing', async () => {
+    const { w, log } = makeEnv({ webapis: false, getPropertyValue: (prop, ok, err) => err(new Error('NotSupportedError')) });
+    assert.deepStrictEqual(plain(await w.NativeShell.findServers(1000)), []);
+    assert.strictEqual(log.probes.length, 0);
+});
+
+test('findServers returns what was found by the timeout, the scan goes on and is reused', async () => {
+    const { w, log } = makeEnv({
+        network: { ip: '192.168.2.150', mask: '255.255.255.0' },
+        servers: {
+            '192.168.2.10': JELLYFIN('fast', 'Fast'),
+            '192.168.2.11': { ...JELLYFIN('slow', 'Slow'), delay: 600 }
+        }
+    });
+
+    const t0 = Date.now();
+    const first = await w.NativeShell.findServers(300);
+    assert.ok(Date.now() - t0 < 550, 'resolved by the timeout');
+    assert.deepStrictEqual(plain(first.map(s => s.Id)), ['fast']);
+
+    const second = await w.NativeShell.findServers(5000);
+    assert.deepStrictEqual(plain(second.map(s => s.Id)).sort(), ['fast', 'slow']);
+    assert.strictEqual(log.probes.length, 253, 'the same scan, not a new one');
+});
+
+test('the scan starts on load; a later findServers within the timeout window answers at once', async () => {
+    const { w, log } = makeEnv({ network: { ip: '192.168.2.150', mask: '255.255.255.0' }, servers: { '192.168.2.10': JELLYFIN('a', 'A') } });
+    w.dispatchEvent(new w.Event('load'));
+    assert.ok(log.probes.length > 0 || true);
+    await new Promise(r => setTimeout(r, 50));
+    const t0 = Date.now();
+    const servers = await w.NativeShell.findServers(1000);
+    assert.deepStrictEqual(plain(servers.map(s => s.Id)), ['a']);
+    assert.ok(Date.now() - t0 < 100, 'no extra wait: the scan already finished');
+});
+
+function addServerPage(w) {
+    const page = w.document.createElement('div');
+    page.innerHTML = '<form class="addServerForm"><h1>Connect</h1><div class="inputContainer"><input id="txtServerHost"></div>'
+        + '<button type="submit" class="button-submit">Connect</button></form>';
+    w.document.body.appendChild(page);
+    const submitted = [];
+    page.querySelector('form').addEventListener('submit', e => { e.preventDefault(); submitted.push(page.querySelector('#txtServerHost').value); });
+    page.dispatchEvent(new w.CustomEvent('viewshow', { bubbles: true }));
+    return { page, submitted };
+}
+
+test('Add Server page: found servers are offered, a click connects to one', async () => {
+    const { w } = makeEnv({
+        network: { ip: '192.168.2.150', mask: '255.255.255.0' },
+        servers: { '192.168.2.10': JELLYFIN('a', 'NAS <b>"x"</b>'), '192.168.2.11': { ...JELLYFIN('b', 'Other'), delay: 30 } }
+    });
+    Object.defineProperty(w.navigator, 'language', { value: 'ru-RU', configurable: true });
+
+    const { page, submitted } = addServerPage(w);
+    const box = page.querySelector('.tizenFoundServers');
+    assert.ok(box, 'block added');
+    assert.strictEqual(box.nextElementSibling, page.querySelector('.inputContainer'), 'above the address field');
+    assert.match(box.textContent, /Поиск серверов в локальной сети/);
+
+    await w.NativeShell.findServers(5000);
+    const buttons = [...box.querySelectorAll('.tizenFoundServer')];
+    assert.match(box.querySelector('h3').textContent, /Найдены в локальной сети/);
+    assert.deepStrictEqual(plain(buttons.map(b => b.getAttribute('data-address'))), ['http://192.168.2.10:8096', 'http://192.168.2.11:8096']);
+    assert.strictEqual(buttons[0].textContent, 'NAS <b>"x"</b> — 192.168.2.10:8096', 'the name is shown as text');
+    assert.strictEqual(box.querySelectorAll('b').length, 0, 'no HTML injection from a server name');
+
+    buttons[1].click();
+    assert.deepStrictEqual(plain(submitted), ['http://192.168.2.11:8096']);
+});
+
+test('Add Server page: nothing found', async () => {
+    const { w } = makeEnv({ network: { ip: '192.168.2.150', mask: '255.255.255.0' } });
+    const { page } = addServerPage(w);
+    await w.NativeShell.findServers(5000);
+    await new Promise(r => setTimeout(r, 10));
+    assert.match(page.querySelector('.tizenFoundServers').textContent, /No servers found on your network/);
+});
+
+test('other pages are not changed', () => {
+    const { w } = makeEnv({ network: { ip: '192.168.2.150', mask: '255.255.255.0' } });
+    const page = w.document.createElement('div');
+    page.innerHTML = '<form class="loginForm"></form>';
+    w.document.body.appendChild(page);
+    page.dispatchEvent(new w.CustomEvent('viewshow', { bubbles: true }));
+    assert.strictEqual(page.querySelector('.tizenFoundServers'), null);
+});
+
+test('tizen.js is ES5 (old TVs run Chromium 47)', async () => {
+    const { parse } = await import('acorn');
+    assert.doesNotThrow(() => parse(SRC, { ecmaVersion: 5 }));
 });

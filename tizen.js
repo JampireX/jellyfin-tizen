@@ -242,6 +242,218 @@
         return options;
     }
 
+    // Server discovery: Jellyfin announces itself only over UDP (port 7359), which a web app can't use.
+    // So the TV's /24 subnet is probed over HTTP on the default port. The scan starts with the app and runs in the
+    // background; results are reused for a while.
+
+    var DISCOVERY_PORT = 8096;
+    var DISCOVERY_PROBE_TIMEOUT = 1500;
+    var DISCOVERY_CONCURRENCY = 128; // stays below Chromium's 256 sockets per pool
+    var DISCOVERY_MAX_AGE = 30 * 1000;
+
+    function parseIPv4(text) {
+        var parts = String(text || '').split('.');
+
+        if (parts.length !== 4) {
+            return null;
+        }
+
+        var value = 0;
+
+        for (var i = 0; i < 4; i++) {
+            if (!/^\d{1,3}$/.test(parts[i]) || +parts[i] > 255) {
+                return null;
+            }
+            value = value * 256 + (+parts[i]);
+        }
+
+        return value;
+    }
+
+    function formatIPv4(value) {
+        return [Math.floor(value / 16777216) % 256, Math.floor(value / 65536) % 256, Math.floor(value / 256) % 256, value % 256].join('.');
+    }
+
+    // Host addresses to probe: the subnet of the TV, at most its /24, without the TV itself
+    function discoveryHosts(ip, mask) {
+        var address = parseIPv4(ip);
+        var netmask = parseIPv4(mask);
+
+        if (address === null || address === 0) {
+            return [];
+        }
+
+        // At most a /24: a bigger network is too large to probe
+        if (netmask === null || netmask < 0xFFFFFF00) {
+            netmask = 0xFFFFFF00;
+        }
+
+        var size = 0x100000000 - netmask;
+        var network = address - (address % size);
+        var hosts = [];
+
+        for (var host = network + 1; host < network + size - 1; host++) {
+            if (host !== address) {
+                hosts.push(formatIPv4(host));
+            }
+        }
+
+        return hosts;
+    }
+
+    // The IPv4 address and mask of the TV: Samsung Network API, else Tizen SystemInfo
+    function getNetwork() {
+        if (hasWebApi('network')) {
+            var ip = tryCall('network.getIp', function () {
+                return webapis.network.getIp();
+            });
+            var mask = tryCall('network.getSubnetMask', function () {
+                return webapis.network.getSubnetMask();
+            });
+
+            if (parseIPv4(ip)) {
+                return Promise.resolve({ ip: ip, mask: mask });
+            }
+        }
+
+        return getPropertyValue('ETHERNET_NETWORK').then(function (ethernet) {
+            if (ethernet && parseIPv4(ethernet.ipAddress)) {
+                return { ip: ethernet.ipAddress, mask: ethernet.subnetMask };
+            }
+
+            return getPropertyValue('WIFI_NETWORK').then(function (wifi) {
+                return wifi && parseIPv4(wifi.ipAddress) ? { ip: wifi.ipAddress, mask: wifi.subnetMask } : null;
+            });
+        });
+    }
+
+    // A Jellyfin server at the address, or null
+    function probeServer(host) {
+        return new Promise(function (resolve) {
+            var address = 'http://' + host + ':' + DISCOVERY_PORT;
+            var xhr = new XMLHttpRequest();
+
+            xhr.timeout = DISCOVERY_PROBE_TIMEOUT;
+            xhr.onload = function () {
+                var info = null;
+
+                try {
+                    info = xhr.status === 200 ? JSON.parse(xhr.responseText) : null;
+                } catch (err) {
+                    info = null;
+                }
+
+                if (info && info.Id && /jellyfin/i.test(info.ProductName || '')) {
+                    resolve({ Id: info.Id, Name: info.ServerName || host, Address: address, Version: info.Version });
+                } else {
+                    resolve(null);
+                }
+            };
+            xhr.onerror = xhr.ontimeout = xhr.onabort = function () {
+                resolve(null);
+            };
+
+            try {
+                xhr.open('GET', address + '/System/Info/Public', true);
+                xhr.send();
+            } catch (err) {
+                resolve(null);
+            }
+        });
+    }
+
+    var discovery = null;
+
+    function scanNetwork() {
+        var scan = {
+            started: Date.now(),
+            servers: [],
+            listeners: []
+        };
+
+        function add(server) {
+            for (var i = 0; i < scan.servers.length; i++) {
+                if (scan.servers[i].Id === server.Id) {
+                    return;
+                }
+            }
+
+            scan.servers.push(server);
+            scan.listeners.slice().forEach(function (listener) {
+                tryCall('discovery listener', function () {
+                    listener(scan);
+                });
+            });
+        }
+
+        scan.done = getNetwork().then(function (network) {
+            var hosts = network ? discoveryHosts(network.ip, network.mask) : [];
+            var next = 0;
+
+            console.log('[Tizen] Searching for servers in ' + hosts.length + ' addresses' + (network ? ' near ' + network.ip : ''));
+
+            function worker() {
+                if (next >= hosts.length) {
+                    return Promise.resolve();
+                }
+
+                return probeServer(hosts[next++]).then(function (server) {
+                    if (server) {
+                        console.log('[Tizen] Found server ' + server.Name + ' at ' + server.Address);
+                        add(server);
+                    }
+                    return worker();
+                });
+            }
+
+            var workers = [];
+
+            for (var i = 0; i < Math.min(DISCOVERY_CONCURRENCY, hosts.length); i++) {
+                workers.push(worker());
+            }
+
+            return Promise.all(workers);
+        }).catch(function (err) {
+            console.warn('[Tizen] Server search failed', err);
+        }).then(function () {
+            scan.finished = Date.now();
+            scan.listeners.slice().forEach(function (listener) {
+                tryCall('discovery listener', function () {
+                    listener(scan);
+                });
+            });
+            return scan.servers;
+        });
+
+        return scan;
+    }
+
+    // The current scan, or a new one if there is none or the last one is old
+    function getDiscovery() {
+        if (!discovery || (discovery.finished && Date.now() - discovery.finished > DISCOVERY_MAX_AGE)) {
+            discovery = scanNetwork();
+        }
+
+        return discovery;
+    }
+
+    // Servers found so far, waiting until the scan ends or `timeoutMs` passes since it started
+    function findServers(timeoutMs) {
+        var scan = getDiscovery();
+        var wait = Math.max(0, (timeoutMs || 0) - (Date.now() - scan.started));
+
+        return new Promise(function (resolve) {
+            var timer = setTimeout(done, wait);
+
+            function done() {
+                clearTimeout(timer);
+                resolve(scan.servers.slice());
+            }
+
+            scan.done.then(done);
+        });
+    }
+
     function postMessage() {
         console.log.apply(console, arguments);
     }
@@ -309,6 +521,11 @@
             }
         },
 
+        findServers: function (timeoutMs) {
+            postMessage('findServers', timeoutMs);
+            return findServers(timeoutMs);
+        },
+
         downloadFile: function (url) {
             postMessage('downloadFile', { url: url });
         },
@@ -349,6 +566,97 @@
             postMessage('hideMediaSession');
         }
     };
+
+    // "Add server" page: offer the servers found on the network
+
+    var DISCOVERY_TEXTS = {
+        en: {
+            found: 'Found on your network',
+            searching: 'Searching for servers on your network…',
+            none: 'No servers found on your network. Enter the address below.'
+        },
+        ru: {
+            found: 'Найдены в локальной сети',
+            searching: 'Поиск серверов в локальной сети…',
+            none: 'В локальной сети серверы не найдены. Введите адрес ниже.'
+        }
+    };
+
+    function discoveryText(key) {
+        var language = String(navigator.language || 'en').slice(0, 2).toLowerCase();
+        return (DISCOVERY_TEXTS[language] || DISCOVERY_TEXTS.en)[key];
+    }
+
+    function escapeHtml(text) {
+        return String(text).replace(/[&<>"']/g, function (c) {
+            return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', '\'': '&#39;' }[c];
+        });
+    }
+
+    function showFoundServers(view) {
+        var form = view && view.querySelector && view.querySelector('.addServerForm');
+
+        if (!form) {
+            return;
+        }
+
+        var box = form.querySelector('.tizenFoundServers');
+
+        if (!box) {
+            box = document.createElement('div');
+            box.className = 'tizenFoundServers';
+            form.insertBefore(box, form.querySelector('.inputContainer'));
+
+            box.addEventListener('click', function (e) {
+                var button = e.target.closest ? e.target.closest('.tizenFoundServer') : null;
+                var input = form.querySelector('#txtServerHost');
+                var submit = form.querySelector('.button-submit');
+
+                if (button && input && submit) {
+                    input.value = button.getAttribute('data-address');
+                    submit.click();
+                }
+            });
+        }
+
+        function render(scan) {
+            if (!document.body.contains(box)) {
+                return false;
+            }
+
+            var html;
+
+            if (scan.servers.length) {
+                html = '<h3>' + escapeHtml(discoveryText('found')) + '</h3>' + scan.servers.map(function (server) {
+                    return '<button is="emby-button" type="button" class="raised block button-alt tizenFoundServer" data-address="'
+                        + escapeHtml(server.Address) + '"><span>' + escapeHtml(server.Name) + ' — '
+                        + escapeHtml(server.Address.replace(/^https?:\/\//, '')) + '</span></button>';
+                }).join('');
+            } else {
+                html = '<div class="fieldDescription">' + escapeHtml(discoveryText(scan.finished ? 'none' : 'searching')) + '</div>';
+            }
+
+            box.innerHTML = html + '<br />';
+            return true;
+        }
+
+        var scan = getDiscovery();
+
+        if (render(scan) && !scan.finished) {
+            scan.listeners.push(function update(current) {
+                if (!render(current)) {
+                    current.listeners.splice(current.listeners.indexOf(update), 1);
+                }
+            });
+        }
+    }
+
+    window.addEventListener('viewshow', function (e) {
+        showFoundServers(e.target);
+    });
+
+    // Search early: jellyfin-web asks for servers on every start
+    window.addEventListener('load', getDiscovery);
 
     // Remote control keys
 

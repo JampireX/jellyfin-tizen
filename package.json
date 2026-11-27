@@ -13,6 +13,7 @@
     "test": "node --test test/*.test.js"
   },
   "devDependencies": {
+    "acorn": "8.19.0",
     "gulp": "5.0.1",
     "jsdom": "27.4.0",
     "node-html-parser": "9.0.7"
