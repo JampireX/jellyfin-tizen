@@ -1,5 +1,7 @@
 # Сертификат Samsung без Tizen Studio
 
+> **Windows: есть готовая программа с окном**, Python не нужен. Скачай `jellyfin-tizen-certificate.exe` из [релизов `certificate-app-v…`](https://github.com/JampireX/jellyfin-tizen/releases?q=certificate-app&expanded=true) и запусти: она делает то же, что этот скрипт, и пишет такие же файлы (можно сразу в папку на NAS). Инструкция: [tools/certificate-app](../certificate-app/README.md).
+
 `samsung-certificate.py` выпускает сертификат Samsung (author + distributor) для установки Jellyfin на телевизоры Samsung. Tizen Studio и Certificate Manager не нужны: скрипт делает то же, что Certificate Manager. Процесс повторяет открытый код Samsung ([Samsung/tizen-agent-skills](https://github.com/Samsung/tizen-agent-skills), Apache-2.0):
 
 1. ключи RSA 2048 и запросы на сертификаты создаются на твоём ПК;

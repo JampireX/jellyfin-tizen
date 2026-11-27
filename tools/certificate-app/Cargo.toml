@@ -1,0 +1,21 @@
+[workspace]
+members = ["core", "src-tauri"]
+resolver = "3"
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MPL-2.0"
+repository = "https://github.com/JampireX/jellyfin-tizen"
+
+[profile.dev.package."*"]
+# RSA key generation is unbearably slow without optimizations, also in tests
+opt-level = 3
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "unwind"
+strip = true

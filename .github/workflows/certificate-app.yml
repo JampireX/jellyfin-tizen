@@ -1,0 +1,241 @@
+name: Certificate app
+
+# The Windows app tools/certificate-app (Tauri 2 + React): tests on Linux, a portable exe built and
+# smoke-tested on Windows. Pushes to the default branch publish the exe as the GitHub release
+# `certificate-app-v<version>` (not "latest", so the app builds of `jellyfin-tizen-*` stay first) when
+# that version isn't released yet: release a new version by raising "version" in package.json,
+# Cargo.toml and src-tauri/tauri.conf.json.
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - tools/certificate-app/**
+      - tools/certificate/samsung-ca/**
+      - .github/workflows/certificate-app.yml
+  pull_request:
+    paths:
+      - tools/certificate-app/**
+      - tools/certificate/samsung-ca/**
+      - .github/workflows/certificate-app.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer run of a pull request cancels the older one; runs of master finish (they may publish)
+concurrency:
+  group: certificate-app-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+    working-directory: tools/certificate-app
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Version
+      id: version
+      run: |
+        version="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+        package="$(node -p "require('./package.json').version")"
+        cargo="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+        echo "tauri.conf.json $version, package.json $package, Cargo.toml $cargo"
+        if [ "$version" != "$package" ] || [ "$version" != "$cargo" ]; then
+          echo "::error::The versions differ"
+          exit 1
+        fi
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+
+    - name: Setup Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version: 24
+        cache: npm
+        cache-dependency-path: tools/certificate-app/package-lock.json
+
+    - name: Build frontend
+      run: |
+        npm ci --no-audit
+        npm run build
+
+    # The Linux libraries of Tauri, to lint and test the app crate too (CI on Windows builds the exe)
+    - name: Install Tauri system libraries
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev
+
+    - name: Setup Rust
+      run: |
+        rustup toolchain install stable --profile minimal --component clippy,rustfmt
+        rustup default stable
+
+    - name: Rust cache
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        workspaces: tools/certificate-app
+
+    - name: Format
+      run: cargo fmt --all -- --check
+
+    - name: Clippy
+      run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+    - name: Test
+      run: cargo test --workspace --locked
+
+  build:
+    name: Build (Windows)
+    needs: test
+    runs-on: windows-latest
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Setup Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version: 24
+        cache: npm
+        cache-dependency-path: tools/certificate-app/package-lock.json
+
+    - name: Setup Rust
+      run: |
+        rustup toolchain install stable --profile minimal
+        rustup default stable
+
+    - name: Rust cache
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        workspaces: tools/certificate-app
+
+    - name: Install frontend dependencies
+      run: npm ci --no-audit
+
+    # bundle.active is false: no installer, only the portable exe
+    - name: Build
+      run: npx tauri build
+
+    - name: Self-test
+      shell: pwsh
+      timeout-minutes: 5
+      run: |
+        $exe = Resolve-Path target/release/jellyfin-tizen-certificate.exe
+        $out = Join-Path $env:RUNNER_TEMP 'self-test.txt'
+        # A GUI-subsystem exe: wait for it explicitly
+        $process = Start-Process -FilePath $exe -ArgumentList '--self-test', "`"$out`"" -Wait -PassThru -NoNewWindow
+        $result = if (Test-Path $out) { (Get-Content $out -Raw).Trim() } else { '<no file>' }
+        Write-Host "exit code $($process.ExitCode): $result"
+        if ($process.ExitCode -ne 0 -or $result -ne 'ok') { exit 1 }
+
+    - name: Checksum
+      run: |
+        mkdir -p "$RUNNER_TEMP/out"
+        cp target/release/jellyfin-tizen-certificate.exe "$RUNNER_TEMP/out/"
+        cd "$RUNNER_TEMP/out"
+        sha256sum jellyfin-tizen-certificate.exe > jellyfin-tizen-certificate.exe.sha256
+        cat jellyfin-tizen-certificate.exe.sha256
+        ls -l
+
+    - name: Upload
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: jellyfin-tizen-certificate
+        path: |
+          ${{ runner.temp }}/out/jellyfin-tizen-certificate.exe
+          ${{ runner.temp }}/out/jellyfin-tizen-certificate.exe.sha256
+        if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: [test, build]
+    if: >-
+      github.event_name != 'pull_request'
+      && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    concurrency:
+      group: certificate-app-publish
+      cancel-in-progress: false
+
+    defaults:
+      run:
+        shell: bash
+        working-directory: .
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: certificate-app-v${{ needs.test.outputs.version }}
+      VERSION: ${{ needs.test.outputs.version }}
+
+    steps:
+    # Published once per version; a release without the exe (an interrupted run) gets its files again
+    - name: Check release
+      id: check
+      run: |
+        state=none
+        if assets="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null)"; then
+          state=incomplete
+          if grep -qx jellyfin-tizen-certificate.exe <<<"$assets" && grep -qx jellyfin-tizen-certificate.exe.sha256 <<<"$assets"; then
+            state=complete
+          fi
+        fi
+        echo "Release $TAG: $state"
+        echo "state=$state" >> "$GITHUB_OUTPUT"
+
+    - name: Download
+      if: steps.check.outputs.state != 'complete'
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: jellyfin-tizen-certificate
+
+    - name: Publish release
+      if: steps.check.outputs.state != 'complete'
+      env:
+        STATE: ${{ steps.check.outputs.state }}
+      run: |
+        sha="$(cut -d' ' -f1 jellyfin-tizen-certificate.exe.sha256)"
+        readme="https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/tools/certificate-app/README.md"
+        cat > notes.md <<EOF
+        Программа для Windows, которая выпускает сертификат Samsung (автор + дистрибьютор) для установки Jellyfin на телевизоры Samsung: без Tizen Studio и без Python. Делает то же, что \`tools/certificate/samsung-certificate.py\`. Ключи и пароль остаются на ПК, в Samsung уходят только запросы на подпись.
+
+        ### Как запустить
+
+        1. Скачайте \`jellyfin-tizen-certificate.exe\` ниже. Установка не нужна: это один файл.
+        2. Exe не подписан, поэтому Windows SmartScreen может написать «Система Windows защитила ваш компьютер». Нажмите **Подробнее → Выполнить в любом случае**.
+        3. Окно программы работает на WebView2, он уже есть в Windows 10 и 11.
+        4. Выберите папку (можно сразу папку на NAS, например \`\\\\hub\\docker\\jellyfin-tizen\\certs\`), добавьте DUID телевизора, придумайте пароль и нажмите «Выпустить сертификат». Откроется браузер: войдите в аккаунт Samsung.
+
+        ### Что нужно NAS
+
+        \`author.p12\`, \`distributor.p12\`, \`distributor.crt\`, \`device-profile.xml\` и \`passwords.env\` в \`/volume1/docker/jellyfin-tizen/certs\`. Если выпускали сразу в эту папку на NAS, всё уже на месте.
+
+        ### Проверка файла
+
+        SHA-256 \`jellyfin-tizen-certificate.exe\`: \`$sha\` (PowerShell: \`Get-FileHash .\\jellyfin-tizen-certificate.exe\`).
+
+        Инструкция: [tools/certificate-app/README.md]($readme). Сборка из коммита $GITHUB_SHA.
+        EOF
+        files=(jellyfin-tizen-certificate.exe jellyfin-tizen-certificate.exe.sha256)
+        if [ "$STATE" = incomplete ]; then
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber "${files[@]}"
+        else
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
+            --title "Jellyfin Tizen Certificate $VERSION" --notes-file notes.md "${files[@]}"
+        fi

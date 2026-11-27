@@ -1,0 +1,70 @@
+/* Colors of tracky (light/dark follow the system) */
+:root {
+  --bg: #e9eff7;
+  --header: #dde8f4;
+  --header-border: #a9bfd8;
+  --card: #f4f8fc;
+  --card-border: #b7c9de;
+  --panel: #e2ebf5;
+  --input: #eef4fa;
+  --input-border: #98b4d3;
+  --accent: #1e6fd9;
+  --accent-dim: #4a90d9;
+  --text: #102540;
+  --text-soft: #2c4666;
+  --muted: #55708f;
+  --dim: #8fa5bd;
+  --ok: #157a4b;
+  --row-hover: #d8e6f4;
+  --hover-bg: #eff5fa;
+  --toggle-off: #b7c9de;
+  --toggle-knob: #ffffff;
+  --scrollbar: rgba(30, 111, 217, 0.55);
+  --scrollbar-hover: rgba(30, 111, 217, 0.85);
+  --accent-soft-bg: rgba(30, 111, 217, 0.12);
+  --ok-bg: rgba(23, 138, 85, 0.14);
+  --danger-bg: rgba(204, 63, 40, 0.1);
+  --danger-text: #c0492f;
+  --warn-bg: rgba(201, 138, 0, 0.13);
+  --warn-text: #8a5a00;
+  --log-bg: #f5f8fc;
+  --code-border: #d3e0ee;
+  --font: "Segoe UI", "Segoe UI Variable", system-ui, sans-serif;
+  --mono: "Cascadia Mono", Consolas, "Courier New", monospace;
+  --font-size: 13px;
+  --control-height: 36px;
+  color-scheme: light;
+}
+
+:root[data-theme='dark'] {
+  --bg: #0f1722;
+  --header: #172536;
+  --header-border: #2c4765;
+  --card: #162233;
+  --card-border: #2b4360;
+  --panel: #1b2a3c;
+  --input: #121d2b;
+  --input-border: #35567a;
+  --accent: #3b82e0;
+  --accent-dim: #6ea8ec;
+  --text: #e3ecf7;
+  --text-soft: #c3d2e4;
+  --muted: #8ea4bd;
+  --dim: #5d7490;
+  --ok: #39b27a;
+  --row-hover: #1e3047;
+  --hover-bg: #223650;
+  --toggle-off: #35567a;
+  --toggle-knob: #e3ecf7;
+  --scrollbar: rgba(110, 168, 236, 0.5);
+  --scrollbar-hover: rgba(110, 168, 236, 0.8);
+  --accent-soft-bg: rgba(74, 144, 226, 0.2);
+  --ok-bg: rgba(60, 207, 138, 0.18);
+  --danger-bg: rgba(255, 122, 92, 0.16);
+  --danger-text: #ff8a70;
+  --warn-bg: rgba(224, 182, 74, 0.16);
+  --warn-text: #f0c060;
+  --log-bg: #111a27;
+  --code-border: #2b4360;
+  color-scheme: dark;
+}

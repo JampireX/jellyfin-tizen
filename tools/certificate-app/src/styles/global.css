@@ -1,0 +1,293 @@
+@import './theme.css';
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+html {
+  font-family: var(--font);
+  font-size: var(--font-size);
+  color: var(--text);
+  background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: var(--font-size) var(--font);
+  overflow: hidden;
+  user-select: none;
+  cursor: default;
+}
+
+button,
+input {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+}
+
+button {
+  margin: 0;
+}
+
+button:focus-visible,
+input:focus-visible,
+[role='switch']:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+input,
+.selectable,
+.selectable * {
+  user-select: text;
+  cursor: auto;
+}
+
+input {
+  height: var(--control-height);
+  background-color: var(--input);
+  border: 1px solid var(--input-border);
+  border-radius: 2px;
+  padding: 0 12px;
+  color: var(--text);
+  outline: none;
+  cursor: text;
+  min-width: 0;
+}
+
+input:focus {
+  border-color: var(--accent);
+}
+
+input:disabled {
+  color: var(--muted);
+}
+
+input[aria-invalid='true'] {
+  border-color: var(--danger-text);
+}
+
+input::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+::selection {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar);
+  border-radius: 2px;
+  min-height: 30px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-hover);
+}
+
+.hover-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: var(--control-height);
+  background: var(--input);
+  color: var(--text-soft);
+  border: 1px solid var(--input-border);
+  border-radius: 2px;
+  padding: 0 12px;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.hover-btn:hover {
+  background: var(--hover-bg);
+}
+
+.hover-btn:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+
+.hover-btn:disabled:hover {
+  background: var(--input);
+}
+
+.hover-btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+  padding: 0 18px;
+}
+
+.hover-btn-primary:hover {
+  background: var(--accent-dim);
+}
+
+.hover-btn-primary:disabled,
+.hover-btn-primary:disabled:hover {
+  background: var(--toggle-off);
+  border-color: var(--toggle-off);
+  color: var(--toggle-knob);
+}
+
+.hover-btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  padding: 0 8px;
+}
+
+.icon {
+  display: inline-block;
+  flex: 0 0 auto;
+  line-height: 0;
+}
+
+.icon svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.toggle-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.toggle-row[data-disabled='true'] {
+  opacity: 0.6;
+}
+
+.toggle {
+  position: relative;
+  display: inline-block;
+  width: 44px;
+  height: 26px;
+  border-radius: 4px;
+  background: var(--toggle-off);
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.toggle[data-on='true'] {
+  background: var(--accent);
+}
+
+.toggle-knob {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  width: 18px;
+  height: 18px;
+  border-radius: 3px;
+  background: var(--toggle-knob);
+  transition: left 120ms ease-out;
+}
+
+.toggle[data-on='true'] .toggle-knob {
+  left: 22px;
+}
+
+.toggle-text {
+  cursor: pointer;
+  padding-top: 4px;
+}
+
+.toggle-label {
+  font-weight: 600;
+}
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--card-border);
+  border-radius: 2px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 8px;
+}
+
+.card-title {
+  margin: 0;
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: 0.4px;
+  white-space: nowrap;
+  flex: 1 1 auto;
+}
+
+.card-count {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.card-sep {
+  height: 1px;
+  background: var(--card-border);
+}
+
+.card-body {
+  padding-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.spinner {
+  display: inline-block;
+  flex: 0 0 auto;
+  animation: spinner-rotate 0.96s linear infinite;
+}
+
+.spinner svg {
+  display: block;
+}
+
+@keyframes spinner-rotate {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinner {
+    animation-duration: 2.4s;
+  }
+  .toggle-knob {
+    transition: none;
+  }
+}
