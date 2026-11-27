@@ -9,8 +9,8 @@
 #      Jellyfin Web release, by its build-info.env (~300 bytes).
 #   2. Picks the TVs that don't have this build yet and are ready: on, in Developer Mode with this NAS
 #      as Host PC, Jellyfin not on the screen. Nothing else happens if there are none.
-#   3. Downloads the build, pulls the Tizen SDK image, signs and installs the build to these TVs,
-#      then removes the build, the container and the image. Only logs/ and state/ are kept.
+#   3. Downloads the build, signs and installs it to these TVs in a Tizen SDK container, then removes
+#      the build and the container. The Tizen SDK image (~2 GB) is pulled once and kept.
 #
 # Usage:
 #   jellyfin-tizen-updater.sh --tv <TV_IP> [--tv <TV_IP>...] [options]
@@ -26,7 +26,7 @@
 #   --install-retry MIN     Retry a failed installation after MIN minutes (default: 30)
 #   --install-when-visible  Install even if Jellyfin is on the TV screen (interrupts playback)
 #   --reinstall             Uninstall first and install even if up to date (after a certificate change)
-#   --keep-image            Keep the Tizen SDK Docker image (~2 GB) between updates
+#   --remove-image          Remove the Tizen SDK Docker image after use (it's downloaded again next time)
 #   --duid                  Only print the DUID of each --tv (for the Samsung certificate) and exit
 #
 # Force reinstall to a TV: delete <work>/state/tv-<IP>.installed (or run once with --reinstall).
@@ -56,7 +56,7 @@ WORK_DIR="/volume1/docker/jellyfin-tizen"
 INSTALL_RETRY=30
 INSTALL_WHEN_VISIBLE=0
 REINSTALL=0
-KEEP_IMAGE=0
+REMOVE_IMAGE=0
 PRINT_DUID=0
 
 usage() {
@@ -75,7 +75,8 @@ while [ $# -gt 0 ]; do
         --install-retry) INSTALL_RETRY="${2:?}"; shift 2 ;;
         --install-when-visible) INSTALL_WHEN_VISIBLE=1; shift ;;
         --reinstall) REINSTALL=1; shift ;;
-        --keep-image) KEEP_IMAGE=1; shift ;;
+        --remove-image) REMOVE_IMAGE=1; shift ;;
+        --keep-image) shift ;; # the default now
         --duid) PRINT_DUID=1; shift ;;
         -h|--help) usage 0 ;;
         *) echo "Unknown option: $1" >&2; usage 1 ;;

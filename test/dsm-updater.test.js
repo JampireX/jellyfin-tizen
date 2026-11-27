@@ -116,10 +116,10 @@ esac`);
 function assertNoTraces(ctx) {
     assert.deepStrictEqual(fs.readdirSync(ctx.work).sort(), ['logs', 'state'], 'only logs/ and state/ are left');
     assert.ok(!fs.existsSync(path.join(ctx.work, 'state', 'updater.lock')), 'lock released');
-    assert.ok(!fs.existsSync(path.join(ctx.fake, 'image')), 'image removed');
+    assert.ok(!ctx.dockerCalls().some(c => c.startsWith('docker rmi')), 'the image is never removed by default');
 }
 
-test('installs a new build, then removes the container, the image and the files', async t => {
+test('installs a new build, then removes the container and the files, keeps the image', async t => {
     const ctx = await setup(t);
     const r = await ctx.run();
 
@@ -136,9 +136,10 @@ test('installs a new build, then removes the container, the image and the files'
     assert.match(run, / vitalets\/tizen-webos-sdk:3\.0 \/scripts\/install\.sh$/);
 
     const name = run.match(/--name (\S+)/)[1];
-    const order = [`docker pull -q ${IMAGE}`, run, `docker rm -f ${name}`, `docker rmi ${IMAGE}`].map(c => calls.indexOf(c));
+    const order = [`docker pull -q ${IMAGE}`, run, `docker rm -f ${name}`].map(c => calls.indexOf(c));
     assert.ok(order.every(i => i !== -1), calls.join('\n'));
-    assert.deepStrictEqual(order, [...order].sort((a, b) => a - b), 'pull -> run -> rm -> rmi');
+    assert.deepStrictEqual(order, [...order].sort((a, b) => a - b), 'pull -> run -> rm');
+    assert.ok(fs.existsSync(path.join(ctx.fake, 'image')), 'image kept');
 
     assert.strictEqual(fs.readFileSync(path.join(ctx.work, 'state', `tv-${TV1}.installed`), 'utf8').trim(), 'websha:tizen1');
     assert.ok(ctx.log().some(l => l.endsWith(`TV ${TV1}: installed app version 12.4.0`)));
@@ -261,7 +262,7 @@ test('server 12.4.0 uses tag v12.4.0, then v12.4; a missing build is reported', 
     assert.deepStrictEqual(ctx.dockerCalls(), []);
 });
 
-test('two TVs: the image is pulled once and removed after the last installation', async t => {
+test('two TVs: the image is pulled once', async t => {
     const ctx = await setup(t);
     ctx.state.tvs[TV2] = {};
 
@@ -271,18 +272,33 @@ test('two TVs: the image is pulled once and removed after the last installation'
     const calls = ctx.dockerCalls();
     assert.strictEqual(calls.filter(c => c.startsWith('docker pull')).length, 1);
     assert.strictEqual(calls.filter(c => c.startsWith('docker run')).length, 2);
-    assert.strictEqual(calls.filter(c => c.startsWith('docker rmi')).length, 1);
-    assert.ok(calls.lastIndexOf(`docker rmi ${IMAGE}`) > calls.findLastIndex(c => c.startsWith('docker run')));
     assert.ok(fs.existsSync(path.join(ctx.work, 'state', `tv-${TV1}.installed`)));
     assert.ok(fs.existsSync(path.join(ctx.work, 'state', `tv-${TV2}.installed`)));
     assertNoTraces(ctx);
 });
 
-test('--keep-image keeps the image', async t => {
+test('a downloaded image is reused: no second download', async t => {
+    const ctx = await setup(t);
+    assert.strictEqual((await ctx.run()).code, 0);
+    ctx.state.releases['jellyfin-tizen-v12.4'] = makeRelease(ctx.dir, 'tizen2');
+    ctx.reset();
+
+    assert.strictEqual((await ctx.run()).code, 0);
+    const calls = ctx.dockerCalls();
+    assert.ok(calls.some(c => c.startsWith('docker run ')), 'installed');
+    assert.ok(!calls.some(c => c.startsWith('docker pull')), 'not downloaded again');
+    assert.ok(fs.existsSync(path.join(ctx.fake, 'image')));
+});
+
+test('--remove-image removes the image after use; --keep-image is still accepted', async t => {
     const ctx = await setup(t);
 
-    assert.strictEqual((await ctx.run('--keep-image')).code, 0);
-    assert.ok(!ctx.dockerCalls().some(c => c.startsWith('docker rmi')));
+    assert.strictEqual((await ctx.run('--remove-image')).code, 0);
+    assert.ok(ctx.dockerCalls().at(-1) === `docker rmi ${IMAGE}`);
+    assert.ok(!fs.existsSync(path.join(ctx.fake, 'image')));
+
+    ctx.state.releases['jellyfin-tizen-v12.4'] = makeRelease(ctx.dir, 'tizen2');
+    assert.strictEqual((await ctx.run('--keep-image')).code, 0, 'old option still works');
     assert.ok(fs.existsSync(path.join(ctx.fake, 'image')));
 });
 
@@ -368,7 +384,7 @@ test('rejects invalid arguments', async t => {
     assert.deepStrictEqual(ctx.requests, [], 'nothing is queried on invalid arguments');
 });
 
-test('--duid prints the DUID of each TV, then removes the container and the image', async t => {
+test('--duid prints the DUID of each TV, removes the containers, keeps the image', async t => {
     const ctx = await setup(t);
     ctx.state.tvs[TV2] = {};
 
@@ -381,8 +397,8 @@ test('--duid prints the DUID of each TV, then removes the container and the imag
     const runs = calls.filter(c => c.startsWith('docker run '));
     assert.strictEqual(runs.length, 2);
     assert.ok(runs.every(c => c.endsWith(' /scripts/duid.sh') && c.includes(' --rm ')));
-    assert.strictEqual(calls.at(-1), `docker rmi ${IMAGE}`);
-    assert.ok(!fs.existsSync(path.join(ctx.fake, 'image')));
+    assert.ok(!calls.some(c => c.startsWith('docker rmi')));
+    assert.ok(fs.existsSync(path.join(ctx.fake, 'image')));
     assert.strictEqual(ctx.tarballRequests(), 0, 'no build is downloaded');
     assert.ok(!fs.existsSync(path.join(ctx.work, 'state', `tv-${TV1}.installed`)), 'nothing installed');
 });
@@ -395,7 +411,7 @@ test('--duid reports a TV that cannot be read', async t => {
 
     assert.strictEqual(r.code, 1);
     assert.match(r.stderr, /Can't read the DUID of 127\.0\.0\.1/);
-    assert.ok(!fs.existsSync(path.join(ctx.fake, 'image')), 'image removed');
+    assert.ok(fs.existsSync(path.join(ctx.fake, 'image')), 'image kept');
 });
 
 test('only the updater copied, without lib/ and container/: fails at once with a hint', async t => {

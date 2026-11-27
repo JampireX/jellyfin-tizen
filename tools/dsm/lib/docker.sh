@@ -1,5 +1,5 @@
 #!/bin/bash
-# Tizen SDK in Docker: pulled on demand, the container and the image are removed afterwards.
+# Tizen SDK in Docker: the image is pulled once and kept (unless REMOVE_IMAGE=1), containers are removed.
 
 TIZEN_IMAGE="${JELLYFIN_TIZEN_IMAGE:-vitalets/tizen-webos-sdk:3.0}"
 DOCKER_USED=0
@@ -69,13 +69,13 @@ docker_duid() {
     docker_run_script duid.sh "$1"
 }
 
-# Remove a leftover container and the image (unless KEEP_IMAGE=1). Safe to call anytime.
+# Remove a leftover container, and the image if REMOVE_IMAGE=1. Safe to call anytime.
 docker_cleanup() {
     [ "$DOCKER_USED" = 1 ] || return 0
 
     [ -z "$CONTAINER" ] || docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
 
-    if [ "${KEEP_IMAGE:-0}" != 1 ] && docker image inspect "$TIZEN_IMAGE" >/dev/null 2>&1; then
+    if [ "${REMOVE_IMAGE:-0}" = 1 ] && docker image inspect "$TIZEN_IMAGE" >/dev/null 2>&1; then
         docker rmi "$TIZEN_IMAGE" >/dev/null 2>&1 || log "WARNING: Can't remove Docker image $TIZEN_IMAGE"
     fi
 }
