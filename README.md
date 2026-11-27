@@ -7,37 +7,77 @@
 <img alt="Logo Banner" src="https://raw.githubusercontent.com/jellyfin/jellyfin-ux/master/branding/SVG/banner-logo-solid.svg?sanitize=true"/>
 </p>
 
+This is a fork of [jellyfin/jellyfin-tizen](https://github.com/jellyfin/jellyfin-tizen): Jellyfin for Samsung Smart TVs, updated for Jellyfin 12 and modern Tizen, with prebuilt builds and automatic installation from a Synology NAS.
+
+## What's Different
+
+**App** (`tizen.js`, the adapter between Jellyfin Web and the TV):
+* Builds with Jellyfin Web 12 (Jellyfin 12 disables the legacy authorization older web clients use).
+* Finds Jellyfin servers on the local network: the Add Server page lists them, and the first start connects to one.
+* Doesn't hang on the splash screen if a TV API doesn't answer.
+* Remote: media keys registered in one batch (unsupported keys are skipped), the separate Pause key works.
+* Turns off the TV screensaver during playback, pauses when the app is hidden and reloads stale content after a long standby.
+* Normal UI size on 8K TVs, real panel resolution for the device profile, no HDR claimed on TVs without HDR.
+* Opens external links in the TV browser, reports the TV model as the device name.
+
+**Build:** a dependency-free gulp build (CSP allows `blob:` for subtitle workers), clear errors for a missing or unsupported Jellyfin Web, tests (`npm test`).
+
+**Tools:**
+* [Prebuilt builds](#prebuilt-builds) for every Jellyfin Web release, made by GitHub Actions.
+* [tools/certificate](tools/certificate/README.md): create a Samsung certificate without Tizen Studio (Python).
+* [tools/dsm](tools/dsm/README.md): keep TVs up to date from a Synology NAS with a Container Manager project.
+
+The guides of the tools are in Russian.
+
 ## Compatibility
 
-The app is a wrapper around [Jellyfin Web](https://github.com/jellyfin/jellyfin-web). **Build it with the Jellyfin Web version matching your server.**
+The app is a wrapper around [Jellyfin Web](https://github.com/jellyfin/jellyfin-web). **Use the Jellyfin Web version matching your server.**
 
-| Jellyfin Server | Jellyfin Web branch |
-|-----------------|---------------------|
-| 12.x            | `release-12.z`      |
-| 10.11.x         | `release-10.11.z`   |
-| 10.10.x         | `release-10.10.z`   |
-| 10.9.x          | `release-10.9.z`    |
+| Jellyfin Server | Jellyfin Web branch | Prebuilt build |
+|-----------------|---------------------|----------------|
+| 12.x            | `release-12.z`      | `jellyfin-tizen-v12.x` |
+| 10.11.x         | `release-10.11.z`   | on request: run the `Build` workflow with `web-ref` |
+| 10.10.x         | `release-10.10.z`   | on request |
+| 10.9.x          | `release-10.9.z`    | on request |
 
 > Jellyfin 12 disables legacy authorization by default. An app built from an older Jellyfin Web can't be remote controlled by a 12.x server, and some images and sign-in may fail.
 
 > Jellyfin Web 10.8 and older are not supported.
 
+TVs running Tizen 8+ (2024+ models and older models upgraded to Tizen 8) need a **Samsung certificate**: a Tizen certificate is refused (`Invalid certificate chain`).
+
+## Quick Start
+
+1. Create a Samsung certificate for your TV with [tools/certificate](tools/certificate/README.md).
+2. Install the app:
+   * from a Synology NAS, automatically and kept up to date: [tools/dsm](tools/dsm/README.md);
+   * or by hand: download `jellyfin-tizen.tar.gz` of a [prebuilt build](#prebuilt-builds), unpack it into a directory and [sign and install it](#deploy-to-tv) with the Tizen CLI (`tizen package -t wgt -s <profile> -o . -- <directory>`).
+
+## Prebuilt Builds
+
+The `Build` workflow builds the app on every push. Builds of the default branch, and hourly builds for new Jellyfin Web releases, are published as pre-release `jellyfin-tizen-<Jellyfin Web tag>`, e.g. `jellyfin-tizen-v12.4`:
+
+* `jellyfin-tizen.tar.gz`: the unsigned app files (sign them with your certificate);
+* `build-info.env`: Jellyfin Web version and commit, app commit, app id and version.
+
+The app version follows Jellyfin Web (e.g. `12.4.0`). For another Jellyfin Web version: **Actions → Build → Run workflow**, `web-ref` = e.g. `v10.11.11`.
+
+The `Updater Image` workflow publishes the NAS updater as `ghcr.io/jampirex/jellyfin-tizen-updater`.
+
 ## Build Process
-_Also look [Wiki](https://github.com/jellyfin/jellyfin-tizen/wiki)._
+_Also look at the upstream [Wiki](https://github.com/jellyfin/jellyfin-tizen/wiki)._
 
 ### Prerequisites
 * Tizen SDK: [Tizen extension for Visual Studio Code](https://developer.samsung.com/smarttv/develop/getting-started/setting-up-sdk/installing-tv-sdk.html) (recommended) or Tizen Studio CLI (deprecated), with the TV extensions.
-* Samsung Certificate Extension 2.0.73+. Older versions can't create certificates since September 2025.
+* A Samsung certificate: [tools/certificate](tools/certificate/README.md), or Certificate Manager with Samsung Certificate Extension 2.0.73+ (older versions can't create certificates since September 2025).
 * Git
 * Node.js 24+ and npm 11+ (required by Jellyfin Web 12)
 
 ### Getting Started
 
 1. Install prerequisites.
-2. Install Certificate Manager (Samsung Certificate Extension). See [Installing Required Extensions](https://developer.samsung.com/smarttv/develop/getting-started/setting-up-sdk/installing-tv-sdk.html#Installing-Required-Extensions).
-3. Setup Tizen certificate in Certificate Manager. See [Creating Certificates](https://developer.samsung.com/smarttv/develop/getting-started/setting-up-sdk/creating-certificates.html).
-   > TVs running Tizen 8+ (2024+ models and older models upgraded to Tizen 8) may refuse a Tizen certificate (`Invalid certificate chain`). In this case, create a Samsung certificate. You will also need a Samsung account.
-4. Clone or download [Jellyfin Web repository](https://github.com/jellyfin/jellyfin-web).
+2. Create a Samsung certificate (see [Prerequisites](#prerequisites)). With Certificate Manager: [Installing Required Extensions](https://developer.samsung.com/smarttv/develop/getting-started/setting-up-sdk/installing-tv-sdk.html#Installing-Required-Extensions), [Creating Certificates](https://developer.samsung.com/smarttv/develop/getting-started/setting-up-sdk/creating-certificates.html).
+3. Clone or download [Jellyfin Web repository](https://github.com/jellyfin/jellyfin-web).
 
    > The web version must match the server version. See [Compatibility](#compatibility).
 
@@ -47,9 +87,9 @@ _Also look [Wiki](https://github.com/jellyfin/jellyfin-tizen/wiki)._
    > Replace `release-12.z` with the name of the branch you want to build.
 
    > You can also use `git checkout` to switch branches.
-5. Clone or download Jellyfin Tizen (this) repository.
+4. Clone or download Jellyfin Tizen (this) repository.
    ```sh
-   git clone https://github.com/jellyfin/jellyfin-tizen.git
+   git clone https://github.com/JampireX/jellyfin-tizen.git
    ```
 
 ### Build Jellyfin Web
@@ -96,13 +136,7 @@ tizen package -t wgt -o . -- .buildResult
 
 > The Tizen extension for VS Code uses the same CLI. Make sure `node_modules` is excluded from the package.
 
-## Prebuilt Builds
-
-The `Build` workflow builds the app on every push. Builds of the default branch (and hourly builds for new Jellyfin Web releases) are published as a release `jellyfin-tizen-<Jellyfin Web tag>`, e.g. `jellyfin-tizen-v12.4`, with unsigned app files (`jellyfin-tizen.tar.gz`) and `build-info.env`.
-
-To keep TVs up to date automatically from a Synology NAS, see [tools/dsm](tools/dsm/README.md).
-
-To create a Samsung certificate without Tizen Studio, see [tools/certificate](tools/certificate/README.md).
+> To stage the app files like the CI does (with the app version set from Jellyfin Web), run `tools/package.sh ../jellyfin-web <output directory>` after `npm ci`.
 
 ## Deployment
 
@@ -118,16 +152,16 @@ To create a Samsung certificate without Tizen Studio, see [tools/certificate](to
 ### Deploy to TV
 
 1. Run TV.
-2. Activate Developer Mode on TV. See [Enable Developer Mode on the TV](https://developer.samsung.com/smarttv/develop/getting-started/using-sdk/tv-device.html#Connecting-the-TV-and-SDK).
+2. Activate Developer Mode on TV: **Apps** → `12345` (on One UI: **Apps → App Settings** → `12345`) → Developer mode **On**, **Host PC IP** = the IP of the computer that installs → restart the TV (hold the power button until the logo). See [Enable Developer Mode on the TV](https://developer.samsung.com/smarttv/develop/getting-started/using-sdk/tv-device.html#Connecting-the-TV-and-SDK).
 3. Connect to TV with one of the following options:
-   * Device Manager from `Tools -> Device Manager` in Tizen Studio, or Device Manager of the Tizen extension for VS Code.
+   * Device Manager of the Tizen extension for VS Code, or `Tools -> Device Manager` in Tizen Studio.
 
    * sdb:
       ```sh
       sdb connect YOUR_TV_IP
       ```
-4. If you are using a Samsung certificate, allow installs onto your TV using your certificate with one of the following options:
-   > If you need to change or create a new Samsung certificate (see [Getting-Started](#getting-started) step 3), you will need to [re-build WGT](#build-wgt) once you have the Samsung certificate you'll use for the install.
+4. If you are using a Samsung certificate, allow installs onto your TV using your certificate with one of the following options (newer TVs don't need it):
+   > If you need to change or create a new Samsung certificate, you will need to [re-build WGT](#build-wgt) once you have the Samsung certificate you'll use for the install.
 
    * Device Manager:
       * Right-click on the connected device, and select `Permit to install applications`.
@@ -140,10 +174,37 @@ To create a Samsung certificate without Tizen Studio, see [tools/certificate](to
 
    * sdb:
       ```sh
-      sdb push ~/SamsungCertificate/<PROFILE_NAME>/*.xml /home/developer
+      sdb push ~/SamsungCertificate/<PROFILE_NAME>/device-profile.xml /home/developer/device-profile.xml
       ```
 5. Install package.
    ```sh
    tizen install -n Jellyfin.wgt -t UE65NU7400
    ```
    > Specify target with `-t` option. Use `sdb devices` to list them.
+
+   > `Author certificate not match`: the TV has Jellyfin signed by another certificate (from the Samsung store or an older build). Uninstall it first, by the application id: `tizen uninstall -p AprZAARz4r.Jellyfin -t UE65NU7400` (or delete Jellyfin on the TV).
+
+## Development
+
+```sh
+npm ci --ignore-scripts   # dependencies without building www/
+npm test                  # build, tizen.js (jsdom), packaging and NAS scripts
+python -m pip install cryptography
+python -m unittest discover -s test/certificate -p 'test_*.py'   # certificate tool
+```
+
+| Path | |
+|------|---|
+| `tizen.js` | adapter between Jellyfin Web and the TV (`NativeShell`); plain ES5 for old TVs |
+| `gulpfile.js` | prepares `www/` from Jellyfin Web |
+| `config.xml` | Tizen app manifest |
+| `tools/package.sh` | stages the app files and `build-info.env` (CI and NAS) |
+| `tools/certificate/` | Samsung certificate tool |
+| `tools/dsm/` | NAS updater: script, modules, SDK container scripts, Docker image |
+| `test/` | tests |
+| `.github/workflows/` | `Build` (app, releases), `Updater Image` (GHCR) |
+
+## Known Issues
+
+* Playback can hang on some 2025 TVs (Tizen 9) after firmware updates: their HTML5 media pipeline doesn't decode some formats ([#424](https://github.com/jellyfin/jellyfin-tizen/issues/424), [#436](https://github.com/jellyfin/jellyfin-tizen/issues/436)). A player based on Samsung AVPlay is not implemented yet.
+* Server discovery probes only port 8096 in the TV's /24 subnet: servers behind a reverse proxy, on another port or with a base URL must be entered by hand.

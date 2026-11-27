@@ -9,6 +9,8 @@
 
 Закрытые ключи и пароль не покидают ПК: в Samsung уходят только запросы на подпись.
 
+Проверено: сертификат, выпущенный скриптом, принят телевизором Samsung QE55Q77 при установке с NAS.
+
 ## Что нужно
 
 - **Python 3.8+**: Windows — [python.org](https://www.python.org/downloads/) (при установке отметь «Add python.exe to PATH»), macOS/Linux — обычно уже есть.
@@ -16,22 +18,23 @@
   ```sh
   python -m pip install cryptography
   ```
-  (в Windows можно `py -m pip install cryptography`)
+  (в Windows — `py -m pip install cryptography`)
 - **Аккаунт Samsung**.
 - **DUID** телевизора — см. ниже.
 
-Скрипт: скачай репозиторий (**Code → Download ZIP** на GitHub) и возьми папку `tools/certificate` целиком.
+Скрипт: скачай [архив репозитория](https://github.com/JampireX/jellyfin-tizen/archive/refs/heads/master.zip), распакуй и открой папку `jellyfin-tizen-master/tools/certificate` (нужна целиком).
+
+**Windows:** в папке `tools\certificate` кликни в адресную строку Проводника, набери `cmd` и нажми Enter — откроется командная строка в этой папке. Команды ниже запускай как `py …` вместо `python …`.
 
 ## 1. DUID телевизора
 
 DUID — идентификатор ТВ, который записывается в сертификат. Есть два способа его получить.
 
-**С NAS** (если ТВ уже настроен на NAS, IP хоста менять не нужно):
+**С NAS** (если ТВ уже настроен на NAS, IP хоста менять не нужно): в Container Manager — **Контейнер → jellyfin-tizen-updater → Терминал → Создать → bash**, или по SSH `sudo docker exec -it jellyfin-tizen-updater bash`, затем:
 ```sh
-sudo -i
-bash /volume1/docker/jellyfin-tizen/jellyfin-tizen-updater.sh --tv IP_ТВ --duid
+updater --duid
 ```
-Выведет строку `IP_ТВ DUID`. Если образа Tizen SDK ещё нет, он скачается (~2 ГБ) и останется для установки.
+Выведет строки `IP_ТВ DUID` для телевизоров из `TV_IP`. Если образа Tizen SDK ещё нет, он скачается (~2 ГБ) и останется для установки. Без контейнера: `bash /volume1/docker/jellyfin-tizen/jellyfin-tizen-updater.sh --tv IP_ТВ --duid` (от root).
 
 **С ПК напрямую**: на ТВ `Apps` → `12345` → **Host PC IP** = IP этого ПК → перезагрузить ТВ. Затем запусти скрипт с `--tv IP_ТВ` вместо `--duid`. После этого верни на ТВ IP NAS.
 
@@ -58,7 +61,9 @@ python samsung-certificate.py --duid DUID_ТВ
 
 ## 3. На NAS
 
-Скопируй `author.p12`, `distributor.p12`, `device-profile.xml` и `passwords.env` в `/volume1/docker/jellyfin-tizen/certs`. Если на ТВ уже стояло приложение с другим сертификатом (из магазина или от прежней сборки), первый запуск апдейтера сделай с `--reinstall`.
+Скопируй `author.p12`, `distributor.p12`, `device-profile.xml` и `passwords.env` в `/volume1/docker/jellyfin-tizen/certs` (File Station → `docker/jellyfin-tizen/certs`). Дальше — [tools/dsm](../dsm/README.md).
+
+Если на ТВ уже стоит Jellyfin с другим сертификатом (из магазина или от прежней сборки), установка упадёт с `Author certificate not match`: выполни в терминале контейнера `updater --reinstall` — он удалит старое приложение и поставит новое (вход в Jellyfin на ТВ придётся повторить).
 
 ## Добавить телевизор
 
@@ -71,7 +76,7 @@ python samsung-certificate.py --duid DUID_НОВОГО_ТВ
 
 Сертификаты Samsung действуют около года; даты скрипт печатает в конце.
 - **Истёк сертификат дистрибьютора**: запусти скрипт ещё раз с теми же DUID.
-- **Истёк сертификат автора**: запусти с `--new-author`. Старый файл сохранится как `author.p12.old`. Затем на NAS один раз запусти апдейтер с `--reinstall`: приложение, подписанное другим автором, ТВ поверх старого не ставит.
+- **Истёк сертификат автора**: запусти с `--new-author`. Старый файл сохранится как `author.p12.old`. Затем замени файлы на NAS и один раз выполни в контейнере `updater --reinstall`: приложение, подписанное другим автором, ТВ поверх старого не ставит.
 
 ## Параметры
 
@@ -101,3 +106,4 @@ python samsung-certificate.py --duid DUID_НОВОГО_ТВ
 | `Can't connect to the TV …` | Для `--tv`: Host PC IP на ТВ должен быть IP этого ПК, после смены — перезагрузка ТВ. Или возьми DUID с NAS |
 | `Can't reach https://svdca.samsungqbe.com … (try --insecure …)` | Сеть подменяет TLS (корпоративный прокси, антивирус): попробуй `--insecure` |
 | `The 'cryptography' package is required` после установки | Скрипт запустил другой Python, чем тот, куда ставился пакет (на ПК их несколько). Выполни команду, которую скрипт напечатал под сообщением, или запусти той же версией: `py -3.12 samsung-certificate.py …` |
+| `'py' не является внутренней или внешней командой` | Python не установлен или без «Add python.exe to PATH»: переустанови с этой галочкой и открой новое окно `cmd` |
