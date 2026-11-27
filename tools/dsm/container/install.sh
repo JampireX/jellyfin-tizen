@@ -21,16 +21,26 @@ set -euo pipefail
 PACKAGE_DIR="${PACKAGE_DIR:-/work/package}"
 OUT_DIR="${OUT_DIR:-/work/out}"
 CERTS_DIR="${CERTS_DIR:-/certs}"
-PROFILES_FILE="${PROFILES_FILE:-$HOME/tizen-studio-data/profile/profiles.xml}"
+CLI_LOG="${CLI_LOG:-$HOME/tizen-studio-data/cli/logs/cli.log}"
+PROFILE="jellyfin"
 
 # bash 5.2+ treats `&` in a replacement as the matched text: turn it off
 shopt -u patsub_replacement 2>/dev/null || true
 
-xml_escape() {
-    local s="$1"
-    s="${s//&/&amp;}"; s="${s//</&lt;}"; s="${s//>/&gt;}"; s="${s//\"/&quot;}"
-    printf '%s' "$s"
+# On failure show the end of the Tizen CLI log (it's gone with the container), without the passwords
+show_cli_log() {
+    local rc=$? text secret
+
+    if [ "$rc" != 0 ] && [ -s "$CLI_LOG" ]; then
+        text="$(tail -n 40 "$CLI_LOG")"
+        for secret in "${AUTHOR_PASSWORD:-}" "${DISTRIBUTOR_PASSWORD:-}"; do
+            [ -z "$secret" ] || text="${text//"$secret"/***}"
+        done
+        printf '\n--- %s (last 40 lines) ---\n%s\n' "$CLI_LOG" "$text" >&2
+    fi
 }
+
+trap show_cli_log EXIT
 
 [ -f "$PACKAGE_DIR/config.xml" ] || die "No app in $PACKAGE_DIR"
 
@@ -38,24 +48,22 @@ APP_ID="$(sed -n 's/.*<tizen:application[^>]* id="\([^"]*\)".*/\1/p' "$PACKAGE_D
 [ -n "$APP_ID" ] || die "Can't read application id from config.xml"
 PACKAGE_ID="${APP_ID%%.*}"
 
-# Signing profile
+# Signing profile: created by the CLI itself, which stores the passwords in its own format
+# (a plain password in profiles.xml makes `tizen package` ask for it on a terminal)
 
 SIGN=()
 
 if [ "${USE_CUSTOM_CERT:-0}" = 1 ]; then
-    mkdir -p "$(dirname "$PROFILES_FILE")"
-    cat > "$PROFILES_FILE" <<XML
-<?xml version="1.0" encoding="UTF-8" standalone="no"?>
-<profiles active="custom" version="3.1">
-<profile name="custom">
-<profileitem ca="" distributor="0" key="$CERTS_DIR/author.p12" password="$(xml_escape "${AUTHOR_PASSWORD:-}")" rootca=""/>
-<profileitem ca="" distributor="1" key="$CERTS_DIR/distributor.p12" password="$(xml_escape "${DISTRIBUTOR_PASSWORD:-}")" rootca=""/>
-<profileitem ca="" distributor="2" key="" password="" rootca=""/>
-</profile>
-</profiles>
-XML
-    SIGN=(-s custom)
+    # The CLI writes password files next to the keystores: /certs is read-only
+    KEYS="$(mktemp -d)"
+    cp "$CERTS_DIR/author.p12" "$CERTS_DIR/distributor.p12" "$KEYS/"
+
     echo "Signing with the certificate from $CERTS_DIR"
+    tizen security-profiles add -n "$PROFILE" \
+        -a "$KEYS/author.p12" -p "${AUTHOR_PASSWORD:-}" \
+        -d "$KEYS/distributor.p12" -dp "${DISTRIBUTOR_PASSWORD:-}" </dev/null \
+        || die "Can't create the signing profile (wrong certificate password?)"
+    SIGN=(-s "$PROFILE")
 else
     echo "Signing with the sample Tizen developer certificate"
 fi
@@ -66,8 +74,8 @@ cp -a "$PACKAGE_DIR/." "$WORK/"
 mkdir -p "$OUT_DIR"
 rm -f "$OUT_DIR"/*.wgt
 
-tizen package -t wgt "${SIGN[@]}" -o "$OUT_DIR" -- "$WORK"
-rm -rf "$WORK"
+tizen package -t wgt "${SIGN[@]}" -o "$OUT_DIR" -- "$WORK" </dev/null || true
+rm -rf "$WORK" "${KEYS:-}"
 
 shopt -s nullglob
 WGTS=("$OUT_DIR"/*.wgt)
