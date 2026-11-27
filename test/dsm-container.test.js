@@ -1,5 +1,6 @@
 // Tests for tools/dsm/container/install.sh (runs inside the Tizen SDK container) with fake `tizen` and `sdb`
 import assert from 'node:assert';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -31,18 +32,14 @@ function setup(t, { devices, installOutput = INSTALL_OK, certs = false, devicePr
     fs.writeFileSync(path.join(dir, 'install-output'), installOutput);
     fs.writeFileSync(path.join(dir, 'devices'), devices ?? 'List of devices attached\n192.168.1.50:26101     device          UE65TEST\n');
 
-    // Fake Tizen CLI: `security-profiles add` records its arguments one per line and writes .pwd files next to
-    // the keystores (like the real CLI); `package -s` without such a profile fails like the real password prompt
+    // Fake Tizen CLI: `package -s jellyfin` needs the profile in profiles.xml (else fails like the real password
+    // prompt); fake/package-fails makes packaging fail with a CLI log line containing the password
     fakeBin(bin, 'tizen', `
 echo "tizen $*" >> "${calls}"
 case "$1" in
-    security-profiles)
-        printf '%s\\n' "$@" > "${dir}/profile-args"
-        a="$6"; d="\${10}"
-        [ ! -f "${dir}/profile-fails" ] || { echo "cli error: wrong password $8" >> "$CLI_LOG"; exit 1; }
-        touch "$a.pwd" "$d.pwd" && ls "$(dirname "$a")" > "${dir}/keys-files" && echo "$(dirname "$a")" > "${dir}/keys-dir" ;;
     package)
-        case " $* " in *" -s "*) [ -f "${dir}/profile-args" ] || { echo "Author password: "; echo "prompt failed $AUTHOR_PASSWORD" >> "$CLI_LOG"; exit 1; } ;; esac
+        case " $* " in *" -s jellyfin "*) grep -q 'name="jellyfin"' "$PROFILES_FILE" 2>/dev/null || { echo "Author password: "; exit 1; } ;; esac
+        [ ! -f "${dir}/package-fails" ] || { echo "Invaild password $AUTHOR_PASSWORD" >> "$CLI_LOG"; exit 1; }
         while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2 ;; --) src="$2"; shift 2 ;; *) shift ;; esac; done
         ls "$src" > "${dir}/signed-files"
         touch "$src/author-signature.xml"
@@ -60,10 +57,11 @@ echo "sdb $*" >> "${calls}"
         OUT_DIR: path.join(dir, 'out'),
         CERTS_DIR: certsDir,
         CLI_LOG: path.join(dir, 'cli.log'),
+        PROFILES_FILE: path.join(dir, 'profile', 'profiles.xml'),
         USE_CUSTOM_CERT: certs ? '1' : '0'
     };
 
-    return { dir, pkg, calls, env, certsDir };
+    return { dir, pkg, calls, env, certsDir, profiles: env.PROFILES_FILE };
 }
 
 test('signs with the sample certificate and installs', async t => {
@@ -90,58 +88,82 @@ test('signs a copy: the mounted package is not modified', async t => {
     assert.deepStrictEqual(readLines(path.join(s.dir, 'signed-files')), ['config.xml', 'www']);
 });
 
-test('custom certificate: the CLI creates the profile from writable copies of the keystores', async t => {
+// Tizen's own profile password encryption, as the CLI decrypts it
+function decryptTizenPassword(value) {
+    const decipher = crypto.createDecipheriv('des-ede3', Buffer.from('KYANINYLhijklmnopqrstuvw'), null);
+    return Buffer.concat([decipher.update(Buffer.from(value, 'base64')), decipher.final()]).toString();
+}
+
+function profileItems(file) {
+    return [...fs.readFileSync(file, 'utf8').matchAll(/<profileitem ca="" distributor="(\d)" key="([^"]*)" password="([^"]*)" rootca=""\/>/g)]
+        .map(([, distributor, key, password]) => ({ distributor, key, password }));
+}
+
+test('Tizen password encryption matches the image profile', () => {
+    // vitalets/tizen-webos-sdk ships these in its working default profile
+    assert.strictEqual(decryptTizenPassword('eF0GFnArm/35qusNw7gjmQ=='), 'developer');
+    assert.strictEqual(decryptTizenPassword('Vy63flx5JBMc5GA4iEf8oFy+8aKE7FX/+arrDcO4I5k='), 'tizenpkcs12passfordsigner');
+    assert.strictEqual(decryptTizenPassword('xmEcrXPl1ss='), '');
+});
+
+test('custom certificate: profile with the passwords in the Tizen CLI format', async t => {
     const s = setup(t, { certs: true });
-    const author = 'a&b"<c> $x `y`';
-    const distributor = "p'q";
+    const author = 'a&b"<c> $x `y` \\ é';
+    const distributor = "p'q=";
 
-    fs.chmodSync(s.certsDir, 0o555); // mounted read-only in the container
     const r = await run('bash', [SCRIPT], { env: { ...s.env, AUTHOR_PASSWORD: author, DISTRIBUTOR_PASSWORD: distributor } });
-    fs.chmodSync(s.certsDir, 0o755);
-
     assert.strictEqual(r.code, 0, r.stderr);
 
-    const keys = readLines(path.join(s.dir, 'keys-dir'))[0];
-    assert.notStrictEqual(keys, s.certsDir, 'not the read-only directory');
-    assert.deepStrictEqual(fs.readFileSync(path.join(s.dir, 'profile-args'), 'utf8').split('\n').slice(0, -1), [
-        'security-profiles', 'add', '-n', 'jellyfin',
-        '-a', `${keys}/author.p12`, '-p', author,
-        '-d', `${keys}/distributor.p12`, '-dp', distributor
-    ], 'each password is passed intact as one argument');
-    assert.deepStrictEqual(readLines(path.join(s.dir, 'keys-files')),
-        ['author.p12', 'author.p12.pwd', 'distributor.p12', 'distributor.p12.pwd']);
+    const xml = fs.readFileSync(s.profiles, 'utf8');
+    assert.match(xml, /<profiles active="jellyfin" version="3\.1">\n<profile name="jellyfin">/);
+    const items = profileItems(s.profiles);
+    assert.deepStrictEqual(items.map(i => [i.distributor, i.key]),
+        [['0', `${s.certsDir}/author.p12`], ['1', `${s.certsDir}/distributor.p12`], ['2', '']]);
+    assert.deepStrictEqual(items.map(i => decryptTizenPassword(i.password)), [author, distributor, '']);
+    assert.ok(items.every(i => /^[A-Za-z0-9+/=]+$/.test(i.password)), 'XML-safe');
+    assert.ok(!xml.includes(author) && !xml.includes(distributor), 'no plain passwords');
 
     const calls = readLines(s.calls);
     assert.ok(calls.some(c => c.startsWith('tizen package -t wgt -s jellyfin -o ')));
-    assert.ok(calls.indexOf(calls.find(c => c.startsWith('tizen security-profiles'))) < calls.indexOf(calls.find(c => c.startsWith('tizen package'))));
-    assert.ok(!fs.existsSync(keys), 'keystore copies are removed');
+    assert.ok(!calls.some(c => c.startsWith('tizen security-profiles')), 'the buggy headless command is not used');
 });
 
-test('a failed profile shows the CLI log without the passwords', async t => {
+// A real PKCS#12 keystore made with OpenSSL
+async function makeKeystore(dir, name, password) {
+    const key = path.join(dir, `${name}.key`);
+    const crt = path.join(dir, `${name}.crt`);
+    const p12 = path.join(dir, `${name}.p12`);
+    assert.strictEqual((await run('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=t', '-days', '1', '-keyout', key, '-out', crt])).code, 0);
+    assert.strictEqual((await run('openssl', ['pkcs12', '-export', '-in', crt, '-inkey', key, '-out', p12, '-passout', 'env:P'], { env: { P: password } })).code, 0);
+    fs.rmSync(key);
+    fs.rmSync(crt);
+}
+
+test('a password that does not open the keystore fails before packaging', async t => {
     const s = setup(t, { certs: true });
-    fs.writeFileSync(path.join(s.dir, 'profile-fails'), '');
+    await makeKeystore(s.certsDir, 'author', 'Right-Pass1');
+    await makeKeystore(s.certsDir, 'distributor', 'Right-Pass1');
 
-    const r = await run('bash', [SCRIPT], { env: { ...s.env, AUTHOR_PASSWORD: 'S3cret-a', DISTRIBUTOR_PASSWORD: 'S3cret-d' } });
-
+    let r = await run('bash', [SCRIPT], { env: { ...s.env, AUTHOR_PASSWORD: 'Wrong-Pass1', DISTRIBUTOR_PASSWORD: 'Right-Pass1' } });
     assert.strictEqual(r.code, 1);
-    assert.match(r.stderr, /Can't create the signing profile/);
-    assert.match(r.stderr, /cli\.log \(last 40 lines\)/);
-    assert.match(r.stderr, /cli error: wrong password \*\*\*/);
-    assert.doesNotMatch(r.stderr + r.stdout, /S3cret/);
+    assert.match(r.stderr, /The password from passwords\.env doesn't open author\.p12/);
+    assert.doesNotMatch(r.stderr + r.stdout, /Wrong-Pass1|Right-Pass1/);
     assert.ok(!readLines(s.calls).some(c => c.startsWith('tizen package')), 'no packaging');
+
+    r = await run('bash', [SCRIPT], { env: { ...s.env, AUTHOR_PASSWORD: 'Right-Pass1', DISTRIBUTOR_PASSWORD: 'Right-Pass1' } });
+    assert.strictEqual(r.code, 0, r.stderr);
 });
 
-test('a failed packaging shows the CLI log', async t => {
+test('a failed packaging shows the CLI log without the passwords', async t => {
     const s = setup(t, { certs: true });
-    // A package with -s but no profile behaves like the real password prompt failure
-    const fake = path.join(s.dir, 'bin', 'tizen');
-    fs.writeFileSync(fake, fs.readFileSync(fake, 'utf8').replace('printf', 'true || printf'));
+    fs.writeFileSync(path.join(s.dir, 'package-fails'), '');
 
     const r = await run('bash', [SCRIPT], { env: { ...s.env, AUTHOR_PASSWORD: 'S3cret-a', DISTRIBUTOR_PASSWORD: 'x' } });
 
     assert.strictEqual(r.code, 1);
     assert.match(r.stderr, /Packaging failed/);
-    assert.match(r.stderr, /prompt failed \*\*\*/);
+    assert.match(r.stderr, /cli\.log \(last 40 lines\)/);
+    assert.match(r.stderr, /Invaild password \*\*\*/);
     assert.doesNotMatch(r.stderr + r.stdout, /S3cret/);
     assert.ok(!readLines(s.calls).some(c => c.startsWith('tizen install')), 'no install attempt');
 });
