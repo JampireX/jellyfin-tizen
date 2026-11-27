@@ -38,6 +38,11 @@ await new Promise(resolve => server.on('listening', resolve));
 
 const lines = [];
 const errors = [];
+
+// Errors of the page that end up in Node (e.g. in promises of Node's fetch) are recorded, not fatal
+for (const event of ['uncaughtException', 'unhandledRejection']) {
+    process.on(event, err => errors.push(`${event}: ${String((err && (err.stack || err.message)) || err).slice(0, 500)}`));
+}
 const virtualConsole = new VirtualConsole();
 for (const level of ['log', 'info', 'warn', 'error']) {
     virtualConsole.on(level, (...args) => lines.push(args.map(String).join(' ')));
@@ -67,10 +72,21 @@ const dom = await JSDOM.fromURL(`http://127.0.0.1:${server.address().port}/www/i
         w.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} };
         w.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
         w.Worker = class { postMessage() {} addEventListener() {} terminate() {} };
-        w.fetch = (url, options) => fetch(new URL(url, w.location.href), options);
+        // Node's fetch for the page. jsdom's AbortSignal belongs to another realm, which Node 24 refuses in
+        // Request/fetch: requests are not aborted in this test, the signal is dropped.
+        const withoutSignal = options => {
+            if (!options || !('signal' in options)) return options;
+            const { signal, ...rest } = options;
+            return rest;
+        };
+        w.Request = class extends Request {
+            constructor(input, options) {
+                super(typeof input === 'string' ? new URL(input, w.location.href) : input, withoutSignal(options));
+            }
+        };
+        w.fetch = (input, options) => fetch(typeof input === 'string' ? new URL(input, w.location.href) : input, withoutSignal(options));
         w.Response = Response;
         w.Headers = Headers;
-        w.Request = Request;
         w.HTMLMediaElement.prototype.canPlayType = type => (/avc1|hvc1|hev1|mp4a|ac-3|ec-3/.test(type) ? 'probably' : '');
 
         // A Tizen 9 TV without servers on its network
