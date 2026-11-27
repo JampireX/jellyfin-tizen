@@ -1,4 +1,4 @@
-// Smoke tests for tizen.js with mocked Tizen/Samsung APIs
+// Tests for tizen.js with mocked Tizen/Samsung APIs
 import fs from 'node:fs';
 import assert from 'node:assert';
 import { test } from 'node:test';
@@ -12,7 +12,9 @@ function makeEnv(opts = {}) {
         url: 'http://localhost/www/index.html#/home'
     });
     const w = dom.window;
-    const log = { registered: [], batch: null, unregistered: [], screensaver: [], launched: [], reloads: 0 };
+    const log = { registered: [], batch: null, unregistered: [], screensaver: [], launched: [], reloads: 0, properties: [] };
+
+    for (const [key, value] of Object.entries(opts.localStorage || {})) w.localStorage.setItem(key, value);
 
     Object.defineProperty(w, 'innerWidth', { value: opts.innerWidth || 1920, configurable: true });
     Object.defineProperty(w, 'innerHeight', { value: opts.innerHeight || 1080, configurable: true });
@@ -22,15 +24,20 @@ function makeEnv(opts = {}) {
 
     w.tizen = {
         application: {
-            getCurrentApplication: () => ({ appInfo: { version: '12.4.0' }, exit() { log.exited = true; } }),
-            launchAppControl: (ctrl, id, ok, err) => { log.launched.push(ctrl); }
+            getCurrentApplication: () => ({ appInfo: { version: '12.4.0' }, exit() { if (opts.exitThrows) throw new Error('exit'); log.exited = true; } }),
+            launchAppControl: (ctrl, id, ok, err) => {
+                if (opts.launchThrows) throw new Error('NotFoundError');
+                log.launched.push(ctrl);
+            }
         },
         ApplicationControl: function (op, uri) { this.operation = op; this.uri = uri; },
         systeminfo: {
-            getPropertyValue: opts.getPropertyValue || ((prop, ok) => {
+            getPropertyValue: (prop, ok, err) => {
+                log.properties.push(prop);
+                if (opts.getPropertyValue) return opts.getPropertyValue(prop, ok, err);
                 if (prop === 'PANEL') setTimeout(() => ok({ panelWidth: 3840, panelHeight: 2160 }), 1);
                 else setTimeout(() => ok({ resolutionWidth: 1920, resolutionHeight: 1080 }), 1);
-            })
+            }
         },
         tvinputdevice: {
             getSupportedKeys: () => supported.map((name, i) => ({ name, code: 1000 + i })),
@@ -38,7 +45,10 @@ function makeEnv(opts = {}) {
                 if (!supported.includes(name)) throw new Error('InvalidValuesError');
                 log.registered.push(name);
             },
-            registerKeyBatch: opts.noBatch ? undefined : (names, ok, err) => { log.batch = names.slice(); },
+            registerKeyBatch: opts.noBatch ? undefined : (names, ok, err) => {
+                log.batch = names.slice();
+                if (opts.batchFails) err(new Error('InvalidValuesError'));
+            },
             unregisterKey: name => { log.unregistered.push(name); }
         }
     };
@@ -57,6 +67,8 @@ function makeEnv(opts = {}) {
                 setScreenSaver: state => { log.screensaver.push(state); }
             }
         };
+
+        if (opts.noAppcommon) delete w.webapis.appcommon;
     }
 
     // location.reload can't be mocked in jsdom; replace the call target
@@ -175,7 +187,7 @@ test('keys: MediaPause (keyCode 19) is forwarded as Pause', () => {
 function makeMedia(w, tag) {
     const m = w.document.createElement(tag);
     let paused = true;
-    Object.defineProperty(m, 'paused', { get: () => paused });
+    Object.defineProperty(m, 'paused', { get: () => paused, configurable: true });
     Object.defineProperty(m, 'ended', { get: () => false });
     m.pause = () => { paused = true; m.dispatchEvent(new w.Event('pause')); };
     m.__play = () => { paused = false; m.dispatchEvent(new w.Event('playing')); };
@@ -244,4 +256,128 @@ test('openUrl launches the browser app control', () => {
     assert.strictEqual(log.launched.length, 1);
     assert.strictEqual(log.launched[0].operation, 'http://tizen.org/appcontrol/operation/view');
     assert.strictEqual(log.launched[0].uri, 'https://jellyfin.org');
+});
+
+test('device id: generated once and kept in localStorage, existing one reused', () => {
+    const { w } = makeEnv();
+    const id = w.NativeShell.AppHost.deviceId();
+    assert.ok(id && !id.includes('='));
+    assert.strictEqual(w.localStorage.getItem('_deviceId2'), id);
+
+    const env2 = makeEnv({ localStorage: { _deviceId2: 'existing-id' } });
+    assert.strictEqual(env2.w.NativeShell.AppHost.deviceId(), 'existing-id');
+});
+
+test('device name falls back to the model or a generic name', () => {
+    const { w } = makeEnv();
+    assert.strictEqual(w.NativeShell.AppHost.deviceName(), 'Samsung Smart TV (QE65S95D)');
+    assert.strictEqual(makeEnv({ webapis: false }).w.NativeShell.AppHost.deviceName(), 'Samsung Smart TV');
+
+    const env = makeEnv();
+    env.w.webapis.productinfo.getRealModel = () => { throw new Error('SecurityError'); };
+    // Name is computed at startup: recreate with a failing getRealModel
+    const src = SRC.replace('location.reload();', 'window.__reload();');
+    env.w.eval(src);
+    assert.strictEqual(env.w.NativeShell.AppHost.deviceName(), 'Samsung Smart TV (S95D)');
+});
+
+test('init queries the system info once', async () => {
+    const { w, log } = makeEnv();
+    await Promise.all([w.NativeShell.AppHost.init(), w.NativeShell.AppHost.init()]);
+    await w.NativeShell.AppHost.init();
+    assert.deepStrictEqual(log.properties, ['PANEL']);
+});
+
+test('PANEL with zero size falls back to DISPLAY', async () => {
+    const { w } = makeEnv({
+        getPropertyValue: (prop, ok) => ok(prop === 'PANEL' ? { panelWidth: 0, panelHeight: 0 } : { resolutionWidth: 1920, resolutionHeight: 1080 })
+    });
+    await w.NativeShell.AppHost.init();
+    assert.deepStrictEqual({ ...w.NativeShell.AppHost.screen() }, { width: 3840, height: 2160 });
+});
+
+test('getDeviceProfile passes the options to the builder and returns its result', () => {
+    const { w } = makeEnv({ hdr: false });
+    let received;
+    const profile = w.NativeShell.AppHost.getDeviceProfile(o => { received = o; return { Name: 'profile' }; });
+    assert.deepStrictEqual({ ...profile }, { Name: 'profile' });
+    assert.deepStrictEqual({ ...received }, { enableMkvProgressive: false, enableSsaRender: true, supportsHdr10: false, supportsHlg: false });
+});
+
+test('HDR support is queried once', () => {
+    const { w } = makeEnv();
+    let calls = 0;
+    w.webapis.avinfo.isHdrTvSupport = () => { calls++; return true; };
+    w.NativeShell.AppHost.getDeviceProfile(o => o);
+    w.NativeShell.AppHost.getDeviceProfile(o => o);
+    assert.strictEqual(calls, 1);
+});
+
+test('exit closes the app and survives an API error', () => {
+    const { w, log } = makeEnv();
+    w.NativeShell.AppHost.exit();
+    assert.strictEqual(log.exited, true);
+
+    assert.doesNotThrow(() => makeEnv({ exitThrows: true }).w.NativeShell.AppHost.exit());
+});
+
+test('openUrl survives a missing browser', () => {
+    const { w } = makeEnv({ launchThrows: true });
+    assert.doesNotThrow(() => w.NativeShell.openUrl('https://jellyfin.org'));
+});
+
+test('keys: failed batch registration falls back to one by one', () => {
+    const { w, log } = makeEnv({ batchFails: true, supportedKeys: ['MediaPlay', 'MediaPause'] });
+    w.dispatchEvent(new w.Event('load'));
+    assert.strictEqual(JSON.stringify(log.batch), JSON.stringify(['MediaPlay', 'MediaPause']));
+    assert.deepStrictEqual(log.registered, ['MediaPlay', 'MediaPause']);
+});
+
+test('keys: unsupported MediaPlayPause is never registered', () => {
+    const { w, log } = makeEnv({ supportedKeys: ['MediaPlay'] });
+    w.location.hash = '#/video';
+    w.document.body.dispatchEvent(new w.CustomEvent('viewshow', { bubbles: true }));
+    assert.ok(!log.registered.includes('MediaPlayPause'));
+});
+
+test('screensaver: emptied/ended media re-enables it, missing appcommon is ignored', () => {
+    const { w, log } = makeEnv();
+    const v = makeMedia(w, 'video');
+    v.__play();
+    assert.deepStrictEqual(log.screensaver, [0]);
+    Object.defineProperty(v, 'paused', { get: () => true, configurable: true });
+    v.dispatchEvent(new w.Event('emptied'));
+    assert.deepStrictEqual(log.screensaver, [0, 1]);
+
+    const env = makeEnv({ noAppcommon: true });
+    assert.doesNotThrow(() => makeMedia(env.w, 'audio').__play());
+});
+
+test('lifecycle: no reload on the video page even after a long hide', () => {
+    const { w, log } = makeEnv();
+    let hidden = false;
+    let now = 1000000;
+    Object.defineProperty(w.document, 'hidden', { get: () => hidden });
+    w.Date.now = () => now;
+    w.location.hash = '#/video';
+
+    hidden = true; w.document.dispatchEvent(new w.Event('visibilitychange'));
+    now += 60 * 60 * 1000;
+    hidden = false; w.document.dispatchEvent(new w.Event('visibilitychange'));
+    assert.strictEqual(log.reloads, 0);
+});
+
+test('UI scale follows window resizes', () => {
+    const { w } = makeEnv();
+    assert.strictEqual(w.document.querySelectorAll('style').length, 0);
+
+    Object.defineProperty(w, 'innerWidth', { value: 7680, configurable: true });
+    Object.defineProperty(w, 'innerHeight', { value: 4320, configurable: true });
+    w.dispatchEvent(new w.Event('resize'));
+    assert.strictEqual(w.document.querySelector('style').textContent, 'html.layout-tv{font-size:500.00%}');
+
+    Object.defineProperty(w, 'innerWidth', { value: 1920, configurable: true });
+    Object.defineProperty(w, 'innerHeight', { value: 1080, configurable: true });
+    w.dispatchEvent(new w.Event('resize'));
+    assert.strictEqual(w.document.querySelector('style').textContent, '', 'scale removed');
 });

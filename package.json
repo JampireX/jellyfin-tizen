@@ -10,7 +10,7 @@
   "scripts": {
     "build": "gulp",
     "postinstall": "gulp",
-    "test": "node --test test/build.test.js test/tizen.test.js"
+    "test": "node --test test/*.test.js"
   },
   "devDependencies": {
     "gulp": "5.0.1",

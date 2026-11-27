@@ -1,14 +1,13 @@
 // Tests for the build (gulpfile.js) with a fake Jellyfin Web build
 import assert from 'node:assert';
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+import { listFiles, ROOT, run, tmpDir } from './helpers/shell.js';
+
 const GULP = path.join(ROOT, 'node_modules', 'gulp', 'bin', 'gulp.js');
+const CSP = 'default-src * \'self\' \'unsafe-inline\' \'unsafe-eval\' data: blob: file: ws: wss:;';
 
 const WEB_INDEX = `<!doctype html><html dir="ltr"><head><meta charset="utf-8"><title>Jellyfin</title>
 <script defer="defer" src="runtime.bundle.js?abc"></script>
@@ -17,59 +16,95 @@ const WEB_INDEX = `<!doctype html><html dir="ltr"><head><meta charset="utf-8"><t
 <link href="main.jellyfin.css?abc" rel="stylesheet"></head>
 <body dir="ltr"><div id="reactRoot"></div></body></html>`;
 
-function build(webIndex) {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'jellyfin-tizen-test-'));
-    const webDir = path.join(tmp, 'dist');
-    const outDir = path.join(tmp, 'out');
-
-    fs.mkdirSync(path.join(webDir, 'libraries'), { recursive: true });
-    fs.mkdirSync(outDir);
-    if (webIndex !== null) fs.writeFileSync(path.join(webDir, 'index.html'), webIndex);
-    fs.writeFileSync(path.join(webDir, 'main.jellyfin.bundle.js'), '');
-    fs.writeFileSync(path.join(webDir, 'libraries', 'worker.js'), '');
-
-    try {
-        execFileSync(process.execPath, [GULP, '--gulpfile', path.join(ROOT, 'gulpfile.js'), '--cwd', outDir], {
-            env: { ...process.env, JELLYFIN_WEB_DIR: webDir },
-            stdio: 'pipe'
-        });
-        return {
-            ok: true,
-            html: fs.readFileSync(path.join(outDir, 'www', 'index.html'), 'utf8'),
-            files: fs.readdirSync(path.join(outDir, 'www'), { recursive: true }).map(f => f.split(path.sep).join('/'))
-        };
-    } catch (err) {
-        return { ok: false, output: String(err.stdout) + String(err.stderr) };
-    } finally {
-        fs.rmSync(tmp, { recursive: true, force: true });
-    }
+// Create a fake Jellyfin Web dist
+function makeWeb(dir, { index = WEB_INDEX, files = {} } = {}) {
+    const web = path.join(dir, 'dist');
+    fs.rmSync(web, { recursive: true, force: true });
+    fs.mkdirSync(path.join(web, 'libraries'), { recursive: true });
+    if (index !== null) fs.writeFileSync(path.join(web, 'index.html'), index);
+    fs.writeFileSync(path.join(web, 'main.jellyfin.bundle.js'), '');
+    fs.writeFileSync(path.join(web, 'libraries', 'worker.js'), '');
+    for (const [file, content] of Object.entries(files)) fs.writeFileSync(path.join(web, file), content);
+    return web;
 }
 
-test('injects CSP first and scripts before the main bundle', () => {
-    const result = build(WEB_INDEX);
+async function build(dir, web) {
+    const out = path.join(dir, 'out');
+    fs.mkdirSync(out, { recursive: true });
+
+    const r = await run(process.execPath, [GULP, '--gulpfile', path.join(ROOT, 'gulpfile.js'), '--cwd', out], {
+        env: { JELLYFIN_WEB_DIR: web }
+    });
+    const www = path.join(out, 'www');
+    const ok = r.code === 0;
+
+    return {
+        ok,
+        output: r.stdout + r.stderr,
+        html: ok ? fs.readFileSync(path.join(www, 'index.html'), 'utf8') : '',
+        files: fs.existsSync(www) ? listFiles(www) : []
+    };
+}
+
+test('injects CSP first and the scripts before the main bundle', async t => {
+    const dir = tmpDir(t);
+    const result = await build(dir, makeWeb(dir));
     assert.ok(result.ok, result.output);
 
-    const html = result.html;
+    assert.ok(result.html.startsWith(`<!doctype html><html dir="ltr"><head><meta http-equiv="Content-Security-Policy" content="${CSP}">`), result.html);
 
-    assert.match(html, /^<!doctype html><html dir="ltr"><head><meta http-equiv="Content-Security-Policy" content="[^"]* blob: [^"]*">/);
-
-    const order = ['runtime.bundle.js', '$WEBAPIS/webapis/webapis.js', 'window.appMode', '../tizen.js', 'main.jellyfin.bundle.js', 'serviceworker.js']
-        .map(s => html.indexOf(s));
+    const order = ['runtime.bundle.js', '$WEBAPIS/webapis/webapis.js', 'window.appMode=\'cordova\'', '../tizen.js', 'main.jellyfin.bundle.js', 'serviceworker.js']
+        .map(s => result.html.indexOf(s));
     assert.ok(order.every(i => i !== -1), 'all scripts present');
     assert.deepStrictEqual(order, [...order].sort((a, b) => a - b), 'scripts in order');
-
-    assert.ok(result.files.includes('main.jellyfin.bundle.js'));
-    assert.ok(result.files.includes('libraries/worker.js'));
+    assert.match(result.html, /<script src="\$WEBAPIS\/webapis\/webapis\.js"><\/script>/, 'webapis.js is not deferred');
+    assert.match(result.html, /<script src="\.\.\/tizen\.js" defer><\/script>/, 'tizen.js is deferred');
 });
 
-test('fails if Jellyfin Web is not found', () => {
-    const result = build(null);
+test('copies all assets except index.html unchanged', async t => {
+    const dir = tmpDir(t);
+    const result = await build(dir, makeWeb(dir, { files: { 'font.woff2': 'f' } }));
+    assert.ok(result.ok, result.output);
+    assert.deepStrictEqual(result.files, ['font.woff2', 'index.html', 'libraries', 'libraries/worker.js', 'main.jellyfin.bundle.js']);
+    assert.doesNotMatch(result.output, /USE_SYSTEM_FONTS/, 'no warning for a few fonts');
+});
+
+test('defers the main bundle, so that it runs after tizen.js', async t => {
+    const dir = tmpDir(t);
+    const index = '<!doctype html><html><head><script src="main.jellyfin.bundle.js"></script></head><body></body></html>';
+    const result = await build(dir, makeWeb(dir, { index }));
+    assert.ok(result.ok, result.output);
+    assert.match(result.html, /<script src="main\.jellyfin\.bundle\.js" defer><\/script>/);
+});
+
+test('removes files of a previous build', async t => {
+    const dir = tmpDir(t);
+    assert.ok((await build(dir, makeWeb(dir, { files: { 'old.chunk.js': 'x' } }))).ok);
+
+    const result = await build(dir, makeWeb(dir));
+    assert.ok(result.ok, result.output);
+    assert.ok(!result.files.includes('old.chunk.js'));
+});
+
+test('warns if Jellyfin Web is built without USE_SYSTEM_FONTS', async t => {
+    const dir = tmpDir(t);
+    const fonts = Object.fromEntries(Array.from({ length: 101 }, (_, i) => [`font${i}.woff2`, 'f']));
+    const result = await build(dir, makeWeb(dir, { files: fonts }));
+    assert.ok(result.ok, result.output);
+    assert.match(result.output, /101 font files\. Build it with USE_SYSTEM_FONTS=1/);
+});
+
+test('fails if Jellyfin Web is not found', async t => {
+    const dir = tmpDir(t);
+    const result = await build(dir, makeWeb(dir, { index: null }));
     assert.ok(!result.ok);
     assert.match(result.output, /Jellyfin Web build not found/);
 });
 
-test('fails for unsupported Jellyfin Web (no main bundle)', () => {
-    const result = build('<!doctype html><html><head><script src="scripts/apploader.js"></script></head><body></body></html>');
+test('fails for unsupported Jellyfin Web (no main bundle)', async t => {
+    const dir = tmpDir(t);
+    const index = '<!doctype html><html><head><script src="scripts/apploader.js"></script></head><body></body></html>';
+    const result = await build(dir, makeWeb(dir, { index }));
     assert.ok(!result.ok);
     assert.match(result.output, /Jellyfin Web 10\.9 or newer is required/);
 });
