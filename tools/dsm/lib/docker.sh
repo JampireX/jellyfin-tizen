@@ -36,24 +36,37 @@ docker_prepare() {
     fi
 }
 
-# Sign `package_dir` and install it to TV `ip` (see container/install.sh). Output goes to stdout/stderr.
-docker_install() {
-    local ip="$1" package_dir="$2" out_dir="$3"
-    local args=(--rm --network host
-        -v "$CONTAINER_DIR:/scripts:ro" -v "$package_dir:/work/package:ro" -v "$out_dir:/work/out"
-        -e TV_IP="$ip" -e REINSTALL="${REINSTALL:-0}" -e USE_CUSTOM_CERT -e AUTHOR_PASSWORD -e DISTRIBUTOR_PASSWORD)
+# Run container/<script> for TV `ip` with extra docker arguments. Output goes to stdout/stderr.
+docker_run_script() {
+    local script="$1" ip="$2"
+    shift 2
 
-    [ "${USE_CUSTOM_CERT:-0}" != 1 ] || args+=(-v "$CERTS_DIR:/certs:ro")
+    CONTAINER="jellyfin-tizen-${script%.sh}-$$-${ip//./-}"
 
-    mkdir -p "$out_dir"
-    CONTAINER="jellyfin-tizen-install-$$-${ip//./-}"
-
-    docker run --name "$CONTAINER" "${args[@]}" --entrypoint bash "$TIZEN_IMAGE" /scripts/install.sh
+    docker run --name "$CONTAINER" --rm --network host -v "$CONTAINER_DIR:/scripts:ro" -e TV_IP="$ip" "$@" \
+        --entrypoint bash "$TIZEN_IMAGE" "/scripts/$script"
     local rc=$?
 
     docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
     CONTAINER=""
     return "$rc"
+}
+
+# Sign `package_dir` and install it to TV `ip` (see container/install.sh)
+docker_install() {
+    local ip="$1" package_dir="$2" out_dir="$3"
+    local args=(-v "$package_dir:/work/package:ro" -v "$out_dir:/work/out"
+        -e REINSTALL="${REINSTALL:-0}" -e USE_CUSTOM_CERT -e AUTHOR_PASSWORD -e DISTRIBUTOR_PASSWORD)
+
+    [ "${USE_CUSTOM_CERT:-0}" != 1 ] || args+=(-v "$CERTS_DIR:/certs:ro")
+
+    mkdir -p "$out_dir"
+    docker_run_script install.sh "$ip" "${args[@]}"
+}
+
+# Print the DUID of TV `ip` (see container/duid.sh)
+docker_duid() {
+    docker_run_script duid.sh "$1"
 }
 
 # Remove a leftover container and the image (unless KEEP_IMAGE=1). Safe to call anytime.

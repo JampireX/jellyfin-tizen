@@ -13,18 +13,15 @@
 #   /certs (ro)           certificate, optional device-profile.xml (install permit)
 
 set -euo pipefail
-export PATH="$PATH:/tizen-studio/tools:/tizen-studio/tools/ide/bin"
+
+# shellcheck source=connect.sh
+. "$(dirname "${BASH_SOURCE[0]}")/connect.sh"
 
 # Overrides are for tests only
 PACKAGE_DIR="${PACKAGE_DIR:-/work/package}"
 OUT_DIR="${OUT_DIR:-/work/out}"
 CERTS_DIR="${CERTS_DIR:-/certs}"
 PROFILES_FILE="${PROFILES_FILE:-$HOME/tizen-studio-data/profile/profiles.xml}"
-
-die() {
-    echo "ERROR: $*" >&2
-    exit 1
-}
 
 # bash 5.2+ treats `&` in a replacement as the matched text: turn it off
 shopt -u patsub_replacement 2>/dev/null || true
@@ -35,7 +32,6 @@ xml_escape() {
     printf '%s' "$s"
 }
 
-[ -n "${TV_IP:-}" ] || die "TV_IP is not set"
 [ -f "$PACKAGE_DIR/config.xml" ] || die "No app in $PACKAGE_DIR"
 
 APP_ID="$(sed -n 's/.*<tizen:application[^>]* id="\([^"]*\)".*/\1/p' "$PACKAGE_DIR/config.xml" | head -1)"
@@ -81,14 +77,8 @@ echo "Package: $(basename "$WGT")"
 
 # Connect
 
-sdb connect "$TV_IP" || true
-
-read -r SERIAL STATE NAME <<< "$(sdb devices | awk -v ip="$TV_IP" '$1 == ip || index($1, ip ":") == 1 { print $1, $2, $3; exit }')" || true
-
-if [ -z "${SERIAL:-}" ] || [ "${STATE:-}" != "device" ]; then
-    sdb devices || true
-    die "Can't connect to the TV. Check Developer Mode, Host PC IP (must be this NAS) and restart the TV"
-fi
+[ -n "${TV_IP:-}" ] || die "TV_IP is not set"
+connect_tv
 
 echo "Connected: $SERIAL (${NAME:-unknown})"
 
@@ -108,7 +98,7 @@ fi
 OUTPUT="$(cd "$OUT_DIR" && tizen install -n "$(basename "$WGT")" -t "$NAME" 2>&1)" || true
 echo "$OUTPUT"
 
-sdb disconnect "$TV_IP" >/dev/null 2>&1 || true
+disconnect_tv
 
 if grep -qiE 'install failed|failed to install' <<< "$OUTPUT"; then
     if grep -qi 'certificate' <<< "$OUTPUT"; then

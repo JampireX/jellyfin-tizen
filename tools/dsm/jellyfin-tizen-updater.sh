@@ -27,6 +27,7 @@
 #   --install-when-visible  Install even if Jellyfin is on the TV screen (interrupts playback)
 #   --reinstall             Uninstall first and install even if up to date (after a certificate change)
 #   --keep-image            Keep the Tizen SDK Docker image (~2 GB) between updates
+#   --duid                  Only print the DUID of each --tv (for the Samsung certificate) and exit
 #
 # Force reinstall to a TV: delete <work>/state/tv-<IP>.installed (or run once with --reinstall).
 
@@ -50,9 +51,10 @@ INSTALL_RETRY=30
 INSTALL_WHEN_VISIBLE=0
 REINSTALL=0
 KEEP_IMAGE=0
+PRINT_DUID=0
 
 usage() {
-    sed -n '3,32p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,33p' "$0" | sed 's/^# \{0,1\}//'
     exit "${1:-0}"
 }
 
@@ -68,6 +70,7 @@ while [ $# -gt 0 ]; do
         --install-when-visible) INSTALL_WHEN_VISIBLE=1; shift ;;
         --reinstall) REINSTALL=1; shift ;;
         --keep-image) KEEP_IMAGE=1; shift ;;
+        --duid) PRINT_DUID=1; shift ;;
         -h|--help) usage 0 ;;
         *) echo "Unknown option: $1" >&2; usage 1 ;;
     esac
@@ -105,6 +108,23 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
 rotate_log
+
+# DUIDs for the certificate: `<IP> <DUID>` lines
+
+if [ "$PRINT_DUID" = 1 ]; then
+    docker_prepare || die "$DOCKER_ERROR"
+
+    for ip in "${TVS[@]}"; do
+        if duid="$(docker_duid "$ip")"; then
+            echo "$ip $duid"
+        else
+            echo "ERROR: Can't read the DUID of $ip" >&2
+            RC=1
+        fi
+    done
+
+    exit "${RC:-0}"
+fi
 
 # 1. Find the build
 

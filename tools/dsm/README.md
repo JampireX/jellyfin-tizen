@@ -25,8 +25,10 @@ tools/dsm/
 │   ├── tv.sh                   готовность ТВ (вкл., режим разработчика, IP хоста, Jellyfin не на экране)
 │   ├── certs.sh                сертификат и пароли
 │   └── docker.sh               pull → run → удаление контейнера и образа
-└── container/
-    └── install.sh              выполняется внутри контейнера Tizen SDK: подпись и установка
+└── container/                  выполняется внутри контейнера Tizen SDK
+    ├── connect.sh              подключение к ТВ по sdb
+    ├── install.sh              подпись и установка
+    └── duid.sh                 DUID телевизора (для сертификата)
 ```
 
 ## 1. GitHub
@@ -53,7 +55,10 @@ tools/dsm/
    chmod -R go-rwx /volume1/docker/jellyfin-tizen
    ```
    Так же обновляются скрипты. Образ Docker скачивать вручную не нужно.
-5. Сертификат — в `/volume1/docker/jellyfin-tizen/certs`:
+5. Сертификат — в `/volume1/docker/jellyfin-tizen/certs`. Нет сертификата — выпусти его скриптом [`tools/certificate`](../certificate/README.md) на ПК (Tizen Studio не нужен); DUID телевизора для него выдаст NAS:
+   ```sh
+   bash /volume1/docker/jellyfin-tizen/jellyfin-tizen-updater.sh --tv 192.168.1.50 --duid
+   ```
    - `author.p12`, `distributor.p12` — из `~/SamsungCertificate/<профиль>/` на ПК, где создавался сертификат Samsung (в Windows `C:\Users\<имя>\SamsungCertificate\<профиль>\`). В сертификат должен входить DUID телевизора;
    - `device-profile.xml` — оттуда же, если есть (будет отправлен на ТВ);
    - `passwords.env`:
@@ -136,3 +141,10 @@ bash /volume1/docker/jellyfin-tizen/jellyfin-tizen-updater.sh --tv 192.168.1.50 
 | Приложение удалили с ТВ | Удалите `state/tv-<IP>.installed` или запустите с `--reinstall` |
 
 Справка по параметрам: `bash jellyfin-tizen-updater.sh --help`.
+
+## Добавить телевизор
+
+1. На новом ТВ: режим разработчика, Host PC IP = IP NAS, перезагрузка.
+2. `bash jellyfin-tizen-updater.sh --tv IP_НОВОГО_ТВ --duid` → DUID.
+3. На ПК: `python samsung-certificate.py --duid DUID` (см. [tools/certificate](../certificate/README.md)) → заменить на NAS `distributor.p12` и `device-profile.xml`.
+4. Добавить `--tv IP_НОВОГО_ТВ` в задачу планировщика.

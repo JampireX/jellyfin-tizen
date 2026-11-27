@@ -82,6 +82,7 @@ case "$1" in
             case "$a" in TV_IP=*) ip="\${a#TV_IP=}" ;; *:/work/package:ro) pkg="\${a%:/work/package:ro}" ;; esac
         done
         echo "USE_CUSTOM_CERT=$USE_CUSTOM_CERT AUTHOR_PASSWORD=$AUTHOR_PASSWORD DISTRIBUTOR_PASSWORD=$DISTRIBUTOR_PASSWORD" >> "${fake}/run-env.log"
+        case "$*" in *" /scripts/duid.sh") [ ! -f "${fake}/run-rc-$ip" ] || exit 1; echo "DUID-\${ip//./-}"; exit 0 ;; esac
         [ -f "$pkg/config.xml" ] || { echo "no package" >&2; exit 3; }
         [ ! -f "${fake}/run-rc-$ip" ] || exit "$(cat "${fake}/run-rc-$ip")"
         echo "Installed" ;;
@@ -365,4 +366,34 @@ test('rejects invalid arguments', async t => {
         assert.notStrictEqual(r.code, 0, args.join(' '));
     }
     assert.deepStrictEqual(ctx.requests, [], 'nothing is queried on invalid arguments');
+});
+
+test('--duid prints the DUID of each TV, then removes the container and the image', async t => {
+    const ctx = await setup(t);
+    ctx.state.tvs[TV2] = {};
+
+    const r = await ctx.run('--tv', TV2, '--duid');
+
+    assert.strictEqual(r.code, 0, r.stderr);
+    assert.strictEqual(r.stdout, `${TV1} DUID-127-0-0-1\n${TV2} DUID-127-0-0-2\n`);
+
+    const calls = ctx.dockerCalls();
+    const runs = calls.filter(c => c.startsWith('docker run '));
+    assert.strictEqual(runs.length, 2);
+    assert.ok(runs.every(c => c.endsWith(' /scripts/duid.sh') && c.includes(' --rm ')));
+    assert.strictEqual(calls.at(-1), `docker rmi ${IMAGE}`);
+    assert.ok(!fs.existsSync(path.join(ctx.fake, 'image')));
+    assert.strictEqual(ctx.tarballRequests(), 0, 'no build is downloaded');
+    assert.ok(!fs.existsSync(path.join(ctx.work, 'state', `tv-${TV1}.installed`)), 'nothing installed');
+});
+
+test('--duid reports a TV that cannot be read', async t => {
+    const ctx = await setup(t);
+    fs.writeFileSync(path.join(ctx.fake, `run-rc-${TV1}`), '1');
+
+    const r = await ctx.run('--duid');
+
+    assert.strictEqual(r.code, 1);
+    assert.match(r.stderr, /Can't read the DUID of 127\.0\.0\.1/);
+    assert.ok(!fs.existsSync(path.join(ctx.fake, 'image')), 'image removed');
 });

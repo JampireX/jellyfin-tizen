@@ -152,3 +152,71 @@ test('does not match another TV with a longer IP', async t => {
 
     assert.strictEqual(r.code, 1, 'TV 192.168.1.5 is not connected');
 });
+
+// container/duid.sh
+
+const DUID_SCRIPT = path.join(ROOT, 'tools/dsm/container/duid.sh');
+
+function setupDuid(t, { capability = 'secure_protocol:enabled\r\nproduct_version:2.0\r\n', output = 'ABCDEF123456\r\n', devices } = {}) {
+    const dir = tmpDir(t);
+    const bin = path.join(dir, 'bin');
+    const calls = path.join(dir, 'calls.log');
+
+    fs.writeFileSync(path.join(dir, 'capability'), capability);
+    fs.writeFileSync(path.join(dir, 'output'), output);
+    fs.writeFileSync(path.join(dir, 'devices'), devices ?? 'List of devices attached\n192.168.1.50:26101     device          UE65TEST\n');
+
+    fakeBin(bin, 'sdb', `
+echo "sdb $*" >> "${calls}"
+case "$1" in
+    devices) cat "${dir}/devices" ;;
+    -s) case "$3" in capability) cat "${dir}/capability" ;; shell) cat "${dir}/output" ;; esac ;;
+esac`);
+
+    return { calls, env: { PATH: `${bin}:${process.env.PATH}`, TV_IP: '192.168.1.50' } };
+}
+
+test('duid: secure protocol uses `0 getduid` and prints the DUID', async t => {
+    const s = setupDuid(t);
+    const r = await run('bash', [DUID_SCRIPT], { env: s.env });
+
+    assert.strictEqual(r.code, 0, r.stderr);
+    assert.strictEqual(r.stdout, 'ABCDEF123456\n');
+    const calls = readLines(s.calls);
+    assert.ok(calls.includes('sdb -s 192.168.1.50:26101 capability'));
+    assert.ok(calls.includes('sdb -s 192.168.1.50:26101 shell 0 getduid'));
+    assert.ok(calls.includes('sdb disconnect 192.168.1.50'));
+});
+
+test('duid: command follows the capabilities, like the Certificate Manager', async t => {
+    for (const [capability, command] of [
+        ['secure_protocol:enabled\nproduct_version:1.0\n', '0 getduidgadget'],
+        ['secure_protocol:disabled\n', '/opt/etc/duid-gadget 2.0 2> /dev/null'],
+        ['', '/opt/etc/duid-gadget 2.0 2> /dev/null']
+    ]) {
+        const s = setupDuid(t, { capability });
+        const r = await run('bash', [DUID_SCRIPT], { env: s.env });
+        assert.strictEqual(r.code, 0, r.stderr);
+        assert.ok(readLines(s.calls).includes(`sdb -s 192.168.1.50:26101 shell ${command}`), capability);
+    }
+});
+
+test('duid: parses a `duid:` line and normalizes the value', async t => {
+    const s = setupDuid(t, { output: '\nmodel: X\nDUID: "abc-12#3"\n' });
+    const r = await run('bash', [DUID_SCRIPT], { env: s.env });
+    assert.strictEqual(r.code, 0, r.stderr);
+    assert.strictEqual(r.stdout, 'ABC-12#3\n');
+});
+
+test('duid: fails on garbage or a disconnected TV', async t => {
+    let s = setupDuid(t, { output: 'command not found: x y\n' });
+    let r = await run('bash', [DUID_SCRIPT], { env: s.env });
+    assert.strictEqual(r.code, 1);
+    assert.match(r.stderr, /Can't read the DUID/);
+    assert.strictEqual(r.stdout, '');
+
+    s = setupDuid(t, { devices: 'List of devices attached\n' });
+    r = await run('bash', [DUID_SCRIPT], { env: s.env });
+    assert.strictEqual(r.code, 1);
+    assert.match(r.stderr, /Can't connect to the TV/);
+});
