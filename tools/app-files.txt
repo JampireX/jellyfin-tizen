@@ -1,0 +1,10 @@
+# The paths (relative to the repository root) that make the app, one per line.
+# tools/package.sh copies only these into the package: nothing else in the repository gets into it, e.g. the
+# private keys in jellyfin-tizen-certs/ of the certificate tool. The Build workflow identifies a build by the last
+# commit that changed them (without www: it's built from Jellyfin Web, not in git) or what builds www (gulpfile.js,
+# and tizen/: the adapter modules, joined into www/tizen.js).
+config.xml
+index.html
+icon.png
+LICENSE
+www

@@ -68,6 +68,9 @@ jobs:
         [ "${{ steps.name.outputs.publish }}" != true ] || docker pull -q "$image"
         docker run --rm --entrypoint updater "$image" --help | head -3
         docker run --rm --entrypoint sh "$image" -c 'for t in bash curl docker nsenter ip awk find tar; do command -v $t >/dev/null || { echo "missing $t"; exit 1; }; done; echo tools ok'
-        # Without TV_IP the entrypoint explains the setup and fails
-        ! docker run --rm -e JELLYFIN_TIZEN_ERROR_DELAY=0 "$image" 2> err.txt
+        # Without TV_IP the entrypoint explains the setup and fails (not `! docker run`: bash -e ignores its status)
+        if docker run --rm -e JELLYFIN_TIZEN_ERROR_DELAY=0 "$image" 2> err.txt; then
+          echo "The entrypoint didn't fail without TV_IP" >&2
+          exit 1
+        fi
         grep -q 'Set TV_IP' err.txt

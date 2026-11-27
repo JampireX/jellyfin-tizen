@@ -23,10 +23,13 @@ on:
 permissions:
   contents: read
 
-# A newer run of the same branch cancels the older one, so an older build can't be published over a newer one
+# One run at a time per branch and Jellyfin Web version: a dispatch for another web-ref (the fix for "No build" on the
+# NAS) is not cancelled by the hourly schedule or a push. A run in progress is not cancelled (a cancel while
+# publishing would leave the release half-updated), but a newer pending run replaces an older pending one, so an
+# older build is never published over a newer one. Pull requests are not published: only their newest commit matters.
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+  group: build-${{ github.ref }}-${{ inputs.web-ref || 'latest' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   prepare:
@@ -46,11 +49,14 @@ jobs:
         fetch-depth: 0
 
     # The build is identified by the last commit that changed the app, so that commits of docs, tests or tools
-    # don't make TVs reinstall the same app
+    # don't make TVs reinstall the same app: the app files of tools/app-files.txt (the list tools/package.sh
+    # packages; www is built, not in git) and what builds the package (tizen/: the adapter, joined into www/tizen.js)
     - name: App revision
       id: app
       run: |
-        commit="$(git log -1 --format=%H -- tizen config.xml index.html icon.png LICENSE gulpfile.js package.json package-lock.json tools/package.sh)"
+        mapfile -t files < <(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^#/d' -e '/^$/d' tools/app-files.txt | grep -vx www)
+        [ ${#files[@]} -gt 0 ] || { echo "No app files in tools/app-files.txt" >&2; exit 1; }
+        commit="$(git log -1 --format=%H -- "${files[@]}" tizen gulpfile.js package.json package-lock.json tools/package.sh tools/app-files.txt)"
         echo "App revision: $commit"
         echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
@@ -135,6 +141,10 @@ jobs:
       working-directory: jellyfin-tizen
       run: npm test
 
+    - name: Boot Jellyfin Web with the adapter
+      working-directory: jellyfin-tizen
+      run: npm run test:boot
+
     - name: Setup Python
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
@@ -154,6 +164,9 @@ jobs:
       run: |
         bash tools/package.sh ../jellyfin-web "$RUNNER_TEMP/out"
         tar -czf "$RUNNER_TEMP/out/jellyfin-tizen.tar.gz" -C "$RUNNER_TEMP/out/package" .
+        # The updater checks the tarball against it: the release is updated file by file, and between its two
+        # downloads the tarball may already be of the next build
+        echo "PACKAGE_SHA256=$(sha256sum "$RUNNER_TEMP/out/jellyfin-tizen.tar.gz" | cut -d' ' -f1)" >> "$RUNNER_TEMP/out/build-info.env"
         cat "$RUNNER_TEMP/out/build-info.env"
 
     - name: Upload
@@ -192,9 +205,19 @@ jobs:
         TAG: ${{ needs.prepare.outputs.tag }}
         WEB_REF: ${{ needs.prepare.outputs.web-ref }}
       run: |
-        # Replace the previous build for this Jellyfin Web version
-        gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --cleanup-tag -y 2>/dev/null || true
-        gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
-          --title "Jellyfin Tizen (Jellyfin Web $WEB_REF)" \
-          --notes "$(printf 'Unsigned build with Jellyfin Web `%s`.\n\n```\n%s\n```\n' "$WEB_REF" "$(cat build-info.env)")" \
-          jellyfin-tizen.tar.gz build-info.env
+        title="Jellyfin Tizen (Jellyfin Web $WEB_REF)"
+        notes="$(printf 'Unsigned build with Jellyfin Web `%s`.\n\n```\n%s\n```\n' "$WEB_REF" "$(cat build-info.env)")"
+
+        # The previous build for this Jellyfin Web version is replaced in place, not deleted with the release: the
+        # NAS updaters miss a file only for the seconds of its upload (--clobber deletes the old one first) and try
+        # again on their next run. The tag may stay on an older commit: the build is identified by build-info.env.
+        if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "$title" --notes "$notes"
+        fi
+
+        # The tarball first: an updater reads build-info.env, then downloads the tarball and checks it against
+        # PACKAGE_SHA256. So it gets the old build-info.env with the old or the new tarball (a mismatch: it tries
+        # again on its next run), or the new build-info.env with the new tarball.
+        gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber jellyfin-tizen.tar.gz
+        gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber build-info.env
+        gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --prerelease --title "$title" --notes "$notes"

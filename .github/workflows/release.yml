@@ -1,0 +1,120 @@
+name: Release
+
+# Publishes a stable release `v<app version>` (e.g. `v12.4.140`) from a published build `jellyfin-tizen-<Jellyfin Web
+# tag>`: the same `jellyfin-tizen.tar.gz` and `build-info.env` (plus `RELEASE_TAG`), the notes of the version from
+# CHANGELOG.md and the Windows certificate app. The builds are replaced by every push; a release is never replaced:
+# a new release needs a new build (a new app version). It becomes the latest release, which the NAS updater installs
+# with UPDATE_CHANNEL=release.
+
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: Build to release (empty = the build of the latest Jellyfin Web release, e.g. jellyfin-tizen-v12.4)
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Release
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Download the build
+      id: build
+      env:
+        GH_TOKEN: ${{ github.token }}
+        INPUT_BUILD: ${{ inputs.build }}
+      run: |
+        build="${INPUT_BUILD:-jellyfin-tizen-$(gh api repos/jellyfin/jellyfin-web/releases/latest -q .tag_name)}"
+        mkdir -p out
+        gh release download "$build" -R "$GITHUB_REPOSITORY" -p build-info.env -p jellyfin-tizen.tar.gz -D out
+        cat out/build-info.env
+
+        value() { sed -n "s/^$1=//p" out/build-info.env | head -1; }
+        version="$(value APP_VERSION)"
+        sum="$(value PACKAGE_SHA256)"
+
+        [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::No app version in $build"; exit 1; }
+        if [ -n "$sum" ] && [ "$(sha256sum out/jellyfin-tizen.tar.gz | cut -d' ' -f1)" != "$sum" ]; then
+          echo "::error::The package of $build doesn't match its build-info.env (being replaced?): try again"
+          exit 1
+        fi
+
+        tag="v$version"
+        if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          echo "::error::$tag is already released: releases are never replaced, push a change of the app for a new build"
+          exit 1
+        fi
+
+        echo "RELEASE_TAG=$tag" >> out/build-info.env
+        {
+          echo "tag=$tag"
+          echo "version=$version"
+          echo "commit=$(value TIZEN_ID)"
+          echo "web=$(value WEB_REF)"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Certificate app
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        # The newest release of the Windows certificate app (its own workflow publishes it)
+        app="$(gh release list -R "$GITHUB_REPOSITORY" --limit 100 --json tagName -q '.[].tagName' \
+          | grep '^certificate-app-v' | sort -V | tail -1 || true)"
+        if [ -n "$app" ]; then
+          gh release download "$app" -R "$GITHUB_REPOSITORY" -p '*.exe' -p '*.sha256' -D out
+          echo "Attached $app"
+        else
+          echo "::warning::No certificate app release yet"
+        fi
+        ls -l out
+
+    - name: Notes
+      env:
+        VERSION: ${{ steps.build.outputs.version }}
+        WEB: ${{ steps.build.outputs.web }}
+      run: |
+        # The CHANGELOG section of <major>.<minor> (up to the next section)
+        series="${VERSION%.*}"
+        awk -v series="$series" '
+          /^## / { inside = ($2 == series || index($2, series ".") == 1) }
+          inside { print }
+        ' CHANGELOG.md > notes.md
+        [ -s notes.md ] || echo "Jellyfin Tizen $VERSION" > notes.md
+        {
+          echo
+          echo "---"
+          echo "App version **$VERSION**, Jellyfin Web \`$WEB\`."
+          echo
+          echo '* `jellyfin-tizen.tar.gz`: the unsigned app (sign it with your Samsung certificate, or let the NAS updater do it)'
+          echo '* `jellyfin-tizen-certificate.exe`: Windows app that creates the Samsung certificate'
+          echo
+          echo '```'
+          cat out/build-info.env
+          echo '```'
+        } >> notes.md
+        cat notes.md
+
+    - name: Publish
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ steps.build.outputs.tag }}
+        VERSION: ${{ steps.build.outputs.version }}
+        COMMIT: ${{ steps.build.outputs.commit }}
+      run: |
+        gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$COMMIT" --latest \
+          --title "Jellyfin Tizen $VERSION" --notes-file notes.md out/*

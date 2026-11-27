@@ -6,7 +6,7 @@
 # Usage: tools/package.sh <jellyfin-web source dir> <output dir>
 #
 # Output:
-#   <output>/package/         App files (same exclusions as `tizen build-web` in README), with the app version
+#   <output>/package/         The app files listed in tools/app-files.txt, with the app version
 #                             <Jellyfin Web major>.<minor>.<build> in config.xml
 #   <output>/build-info.env   WEB_REF, WEB_SHA, WEB_VERSION, TIZEN_ID, APP_ID, APP_VERSION, BUILT_AT
 #
@@ -39,18 +39,21 @@ rm -rf "$OUT/package"
 mkdir -p "$OUT/package"
 OUT="$(cd "$OUT" && pwd)"
 
-shopt -s nullglob
+# Only the listed files: anything else in the repository (e.g. jellyfin-tizen-certs/ of the certificate tool,
+# with private keys) must not get into the package
+APP_FILES="$ROOT/tools/app-files.txt"
+[ -f "$APP_FILES" ] || die "$APP_FILES not found"
 
-for file in "$ROOT"/*; do
-    case "$(basename "$file")" in
-        node_modules|gulpfile*|README*|package.json|package-lock.json|yarn.lock|test|tools) continue ;;
+while IFS= read -r entry; do
+    case "$entry" in
+        /*|..|../*|*/..|*/../*|.) die "Invalid path in tools/app-files.txt: $entry" ;;
     esac
 
-    # Don't copy the output into itself
-    [ "$file" != "$OUT" ] || continue
+    [ -e "$ROOT/$entry" ] || die "$entry (listed in tools/app-files.txt) not found"
 
-    cp -a "$file" "$OUT/package/"
-done
+    mkdir -p "$OUT/package/$(dirname "$entry")"
+    cp -a "$ROOT/$entry" "$OUT/package/$entry"
+done < <(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^#/d' -e '/^$/d' "$APP_FILES")
 
 # App version: <Jellyfin Web major>.<minor>.<build> (Tizen format: x.y.z, x/y <= 255, z <= 65535).
 # Every build of the app gets its own version; the Jellyfin Web version is in build-info.env.

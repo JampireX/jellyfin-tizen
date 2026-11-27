@@ -6,6 +6,10 @@ on:
       - wiki/master
   workflow_dispatch:
 
+# Pushes to the wiki repository with the workflow token
+permissions:
+  contents: write
+
 jobs:
   wiki-sync:
     name: Sync Wiki
@@ -16,12 +20,13 @@ jobs:
       uses: actions/checkout@eef61447b9ff4aafe5dcd4e0bbf5d482be7e7871 # v4.2.1
       with:
         ref: wiki/master
-        fetch-depth: 100
- 
+        # The full history: a push from a shallow clone fails when the wiki lacks the commits behind its boundary
+        fetch-depth: 0
+
     - name: Add Wiki remote
       run: |
         git remote add wikirepo ${{ github.server_url }}/${{ github.repository }}.wiki.git
-        git fetch --depth=100 wikirepo
+        git fetch wikirepo
 
     - name: Push Wiki branch to Wiki repo
       run: |

@@ -10,3 +10,8 @@ __pycache__
 jellyfin-tizen-certs/
 *.p12
 passwords.env
+
+# Builds of tools/certificate-app (Rust and the frontend)
+target/
+tools/certificate-app/dist/
+tools/certificate-app/src-tauri/gen/

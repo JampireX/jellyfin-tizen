@@ -13,21 +13,22 @@ This is a fork of [jellyfin/jellyfin-tizen](https://github.com/jellyfin/jellyfin
 
 **App** (`tizen/`, the adapter between Jellyfin Web and the TV):
 * Builds with Jellyfin Web 12 (Jellyfin 12 disables the legacy authorization older web clients use).
-* **AVPlay player**: video and music on the native player of the TV, for TVs whose HTML5 player fails (2025 TVs with Tizen 9) and for formats it doesn't play (FLAC). Used automatically on Tizen 9+, selectable in *Settings → Client Settings*. Subtitles are drawn over the video from text; image subtitles are burnt in by the server.
-* **Device profile from the TV**: codecs the TV says it can't decode (e.g. AV1) are transcoded instead of failing, videos are limited to what the panel decodes (1080p, 4K, 8K), no HDR on TVs without HDR.
+* **AVPlay player**: video and music on the native player of the TV, for TVs whose HTML5 player fails (2025 TVs with Tizen 9) and for formats it doesn't play (FLAC). Used automatically on Tizen 9+, selectable in *Settings → Client Settings*. Subtitles are drawn over the video from text; image subtitles are burnt in by the server. Skipping forward/back uses the player's own jumps, music seeks without restarting the stream, a loading indicator shows while the video buffers, secondary subtitles (two languages at once) work.
+* **Device profile from the TV**: codecs the TV says it can't decode (e.g. AV1) are transcoded instead of failing, videos are limited to what the panel decodes (1080p, 4K including 4096x2160, 8K), no HDR on TVs without HDR, DTS on 2023+ TVs that report it (Jellyfin Web turns DTS off on every Tizen 4+ TV). With AVPlay the *Burn in subtitles* and *Always remux FLAC* settings are kept.
 * **Logs**: after a playback error the recent log is sent to the server (*Dashboard → Logs*), and by hand from *Client Settings*. Access tokens are hidden.
 * **Remote**: media keys registered in one batch (unsupported keys are skipped), the separate Pause key works. During video: red - subtitles, green - audio track, yellow - playback info, blue - aspect ratio, 0-9 - jump to 0-90 %, Channel up/down - next/previous episode.
-* Finds Jellyfin servers on the local network (HTTP 8096, HTTPS 8920, base URL `/jellyfin`, also the subnets of known servers): the Add Server page lists them, and the first start connects to one.
-* Turns off the TV screensaver during playback; on OLED TVs turns on the Jellyfin logo screensaver for users who have none.
+* Finds Jellyfin servers on the local network (HTTP 8096, HTTPS 8920, base URL `/jellyfin`, also the subnets of known servers): the Add Server page lists them, and the first start connects to one. Known addresses and the router's neighbourhood are asked first, so servers show up within a second; with a saved server the network isn't scanned at startup, and found servers never change the address of a saved one.
+* Turns off the TV screensaver during playback (and turns it back on however playback ends); on OLED TVs turns on the Jellyfin logo screensaver for users who have none.
 * Pauses when the app is hidden; after a standby refreshes the page in place (15 min+) or reloads the app (6 h+).
 * Doesn't hang on the splash screen if a TV API doesn't answer. Normal UI size on 8K TVs. Opens external links in the TV browser, reports the TV model as the device name.
 
-**Build:** a dependency-free gulp build (CSP allows `blob:` for subtitle workers), clear errors for a missing or unsupported Jellyfin Web, tests (`npm test`).
+**Build:** a dependency-free gulp build (CSP allows `blob:` for subtitle workers) that joins the adapter modules into one `www/tizen.js` with a source map, clear errors for a missing or unsupported Jellyfin Web, tests (`npm test`).
 
 **Tools:**
 * [Prebuilt builds](#prebuilt-builds) for every Jellyfin Web release, made by GitHub Actions.
-* [tools/certificate](tools/certificate/README.md): create a Samsung certificate without Tizen Studio (Python).
-* [tools/dsm](tools/dsm/README.md): keep TVs up to date from a Synology NAS with a Container Manager project.
+* [tools/certificate-app](tools/certificate-app/README.md): a Windows app (`.exe` in [Releases](https://github.com/JampireX/jellyfin-tizen/releases)) that creates a Samsung certificate without Tizen Studio, straight into a folder of your choice, e.g. the certificate folder on the NAS.
+* [tools/certificate](tools/certificate/README.md): the same as a Python script (Windows, macOS, Linux).
+* [tools/dsm](tools/dsm/README.md): keep TVs up to date from a Synology NAS with a Container Manager project, also at night: a TV that is off is woken with Wake-on-LAN, updated and turned off again.
 
 The guides of the tools are in Russian.
 
@@ -50,7 +51,7 @@ TVs running Tizen 8+ (2024+ models and older models upgraded to Tizen 8) need a 
 
 ## Quick Start
 
-1. Create a Samsung certificate for your TV with [tools/certificate](tools/certificate/README.md).
+1. Create a Samsung certificate for your TV with the [Windows app](tools/certificate-app/README.md) or the [Python script](tools/certificate/README.md).
 2. Install the app:
    * from a Synology NAS, automatically and kept up to date: [tools/dsm](tools/dsm/README.md);
    * or by hand: download `jellyfin-tizen.tar.gz` of a [prebuilt build](#prebuilt-builds), unpack it into a directory and [sign and install it](#deploy-to-tv) with the Tizen CLI (`tizen package -t wgt -s <profile> -o . -- <directory>`).
@@ -63,6 +64,8 @@ The `Build` workflow builds the app on every push. Builds of the default branch,
 * `build-info.env`: Jellyfin Web version and commit, app commit, app id and version.
 
 The app version is `<Jellyfin Web major>.<minor>.<build>` (e.g. `12.4.140`), where the build number is the number of commits up to the app change, so every build has its own, higher version. For another Jellyfin Web version: **Actions → Build → Run workflow**, `web-ref` = e.g. `v10.11.11`.
+
+Stable releases `v<app version>` (e.g. `v12.4.150`) are made from a build with **Actions → Release → Run workflow**: the same files, the notes from [CHANGELOG.md](CHANGELOG.md) and the Windows certificate app. They are never replaced. The NAS updater installs only them with `UPDATE_CHANNEL=release`.
 
 The `Updater Image` workflow publishes the NAS updater as `ghcr.io/jampirex/jellyfin-tizen-updater`.
 
@@ -130,7 +133,7 @@ If any changes are made to `jellyfin-web/dist/`, the `jellyfin-tizen/www/` direc
 > Make sure you select the appropriate Certificate Profile in Tizen Certificate Manager. This determines which devices you can install the widget on.
 
 ```sh
-tizen build-web -e ".*" -e gulpfile.js -e README.md -e "node_modules/*" -e "package*.json" -e "test/*" -e "tools/*" -e "yarn.lock"
+tizen build-web -e ".*" -e gulpfile.js -e README.md -e CHANGELOG.md -e "node_modules/*" -e "package*.json" -e "test/*" -e "tools/*" -e "tizen/*" -e "jellyfin-tizen-certs/*" -e "yarn.lock"
 tizen package -t wgt -o . -- .buildResult
 ```
 
@@ -197,14 +200,16 @@ python -m unittest discover -s test/certificate -p 'test_*.py'   # certificate t
 
 | Path | |
 |------|---|
-| `tizen/` | adapter between Jellyfin Web and the TV, plain ES5 for old TVs; modules loaded in the order of `modules.json`: `core` (shared helpers), `log`, `device`, `profile`, `discovery`, `keys`, `screensaver`, `lifecycle`, `avplay` (player plugin), `settings` (client settings), `ui`, `shell` (`NativeShell`) |
-| `gulpfile.js` | prepares `www/` from Jellyfin Web |
+| `tizen/` | adapter between Jellyfin Web and the TV, plain ES5 for old TVs; modules in the order of `modules.json`: `core` (shared helpers), `log`, `device`, `profile`, `discovery`, `keys`, `screensaver`, `lifecycle`, `avplay` (player plugin), `settings` (client settings), `ui`, `shell` (`NativeShell`) |
+| `gulpfile.js` | prepares `www/` from Jellyfin Web and joins the adapter modules into `www/tizen.js` (+ source map) |
 | `config.xml` | Tizen app manifest |
 | `tools/package.sh` | stages the app files and `build-info.env` (CI and NAS) |
-| `tools/certificate/` | Samsung certificate tool |
+| `tools/certificate/` | Samsung certificate tool (Python) |
+| `tools/certificate-app/` | Samsung certificate app for Windows (Tauri: Rust + React) |
+| `tools/app-files.txt` | the files that make the app package |
 | `tools/dsm/` | NAS updater: script, modules, SDK container scripts, Docker image |
 | `test/` | tests |
-| `.github/workflows/` | `Build` (app, releases), `Updater Image` (GHCR) |
+| `.github/workflows/` | `Build` (app builds), `Release` (stable releases), `Updater Image` (GHCR), `Certificate App` (Windows exe) |
 
 ## Known Issues
 
