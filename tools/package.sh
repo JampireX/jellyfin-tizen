@@ -8,7 +8,7 @@
 # Output:
 #   <output>/package/         App files (same exclusions as `tizen build-web` in README),
 #                             app version in config.xml follows Jellyfin Web
-#   <output>/build-info.env   WEB_REF, WEB_SHA, WEB_VERSION, TIZEN_ID, APP_VERSION, BUILT_AT
+#   <output>/build-info.env   WEB_REF, WEB_SHA, WEB_VERSION, TIZEN_ID, APP_ID, APP_VERSION, BUILT_AT
 #
 # Environment:
 #   WEB_REF    Jellyfin Web branch or tag (label only)
@@ -31,6 +31,7 @@ OUT="${2:?Usage: $0 <jellyfin-web source dir> <output dir>}"
 WEB_SHA="$(git -C "$WEB_SRC" rev-parse HEAD 2>/dev/null || echo unknown)"
 WEB_VERSION="$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$WEB_SRC/package.json" | head -1)"
 TIZEN_ID="${TIZEN_ID:-$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo local)}"
+APP_ID="$(sed -n 's/.*<tizen:application[^>]* id="\([^"]*\)".*/\1/p' "$ROOT/config.xml" | head -1)"
 
 rm -rf "$OUT/package"
 mkdir -p "$OUT/package"
@@ -65,6 +66,7 @@ WEB_REF=${WEB_REF:-unknown}
 WEB_SHA=$WEB_SHA
 WEB_VERSION=$WEB_VERSION
 TIZEN_ID=$TIZEN_ID
+APP_ID=$APP_ID
 APP_VERSION=$APP_VERSION
 BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 INFO
