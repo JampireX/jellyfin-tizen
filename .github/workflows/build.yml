@@ -1,0 +1,76 @@
+name: Build
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      web-branch:
+        description: Jellyfin Web branch
+        required: true
+        default: release-12.z
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+
+    env:
+      JELLYFIN_WEB_BRANCH: ${{ inputs.web-branch || 'release-12.z' }}
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        path: jellyfin-tizen
+
+    - name: Checkout Jellyfin Web
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: jellyfin/jellyfin-web
+        ref: ${{ env.JELLYFIN_WEB_BRANCH }}
+        path: jellyfin-web
+
+    - name: Setup Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version: 24
+        cache: npm
+        cache-dependency-path: |
+          jellyfin-tizen/package-lock.json
+          jellyfin-web/package-lock.json
+
+    - name: Build Jellyfin Web
+      working-directory: jellyfin-web
+      run: |
+        npm ci --no-audit
+        npm run build:production
+      env:
+        USE_SYSTEM_FONTS: 1
+
+    - name: Prepare Interface
+      working-directory: jellyfin-tizen
+      run: npm ci --no-audit
+      env:
+        JELLYFIN_WEB_DIR: ../jellyfin-web/dist
+
+    - name: Test
+      working-directory: jellyfin-tizen
+      run: npm test
+
+    - name: Upload Interface
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: jellyfin-tizen
+        path: |
+          jellyfin-tizen/config.xml
+          jellyfin-tizen/icon.png
+          jellyfin-tizen/index.html
+          jellyfin-tizen/tizen.js
+          jellyfin-tizen/www/
+        if-no-files-found: error

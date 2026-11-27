@@ -9,14 +9,16 @@
   "license": "MPL-2.0",
   "scripts": {
     "build": "gulp",
-    "postinstall": "gulp"
+    "postinstall": "gulp",
+    "test": "node --test test/build.test.js test/tizen.test.js"
   },
   "devDependencies": {
     "gulp": "5.0.1",
+    "jsdom": "27.4.0",
     "node-html-parser": "9.0.7"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=20.19.0"
   },
   "type": "module"
 }
