@@ -7,6 +7,9 @@ import { parse } from 'node-html-parser';
 const WEB_DIR = path.resolve(process.env.JELLYFIN_WEB_DIR || 'node_modules/jellyfin-web/dist');
 const DEST_DIR = path.resolve('www');
 
+// The adapter between Jellyfin Web and the TV, loaded before Jellyfin Web in this order
+const ADAPTER_MODULES = new URL('./tizen/modules.json', import.meta.url);
+
 console.info('Using jellyfin-web from', WEB_DIR);
 
 // Content Security Policy for the Tizen Web Runtime.
@@ -64,14 +67,16 @@ async function modifyIndex() {
 
     console.debug(`Found main bundle: ${main.getAttribute('src')}`);
 
-    // tizen.js is deferred, so main must be deferred too to run after it
+    // The adapter modules are deferred, so main must be deferred too to run after them
     main.setAttribute('defer', '');
+
+    const modules = JSON.parse(await fs.promises.readFile(ADAPTER_MODULES, 'utf8'));
 
     main.insertAdjacentHTML('beforebegin', [
         // webapis.js must be loaded synchronously before any deferred script
         '<script src="$WEBAPIS/webapis/webapis.js"></script>',
         '<script>window.appMode=\'cordova\';</script>',
-        '<script src="../tizen.js" defer></script>'
+        ...modules.map(module => `<script src="../tizen/${module}" defer></script>`)
     ].join('\n'));
 
     await fs.promises.mkdir(DEST_DIR, { recursive: true });

@@ -1,0 +1,203 @@
+/*
+ * Remote control keys.
+ *
+ * Media keys are registered for the whole app. During video playback:
+ *   red - next subtitle track, green - next audio track, yellow - playback info, blue - aspect ratio,
+ *   0-9 - jump to 0-90 %, Channel up/down - next/previous item (episode).
+ */
+(function (T) {
+    'use strict';
+
+    // Media keys to be handled by the app
+    var MEDIA_KEYS = [
+        'MediaPlay',
+        'MediaPause',
+        'MediaStop',
+        'MediaTrackPrevious',
+        'MediaTrackNext',
+        'MediaRewind',
+        'MediaFastForward'
+    ];
+
+    var EXTRA_KEYS = ['ColorF0Red', 'ColorF1Green', 'ColorF2Yellow', 'ColorF3Blue', 'ChannelUp', 'ChannelDown',
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+
+    // Toggles playback. It is registered on playback pages only, so that the system on-screen playback control
+    // (which sends the separate media keys) is available on other pages.
+    var PLAY_PAUSE_KEY = 'MediaPlayPause';
+
+    // Key codes
+    var MEDIA_PAUSE = 19;
+    var RED = 403;
+    var GREEN = 404;
+    var YELLOW = 405;
+    var BLUE = 406;
+    var CHANNEL_UP = 427;
+    var CHANNEL_DOWN = 428;
+
+    // Commands of Jellyfin Web's inputManager for the color keys
+    var COLOR_COMMANDS = {};
+    COLOR_COMMANDS[RED] = 'changesubtitletrack';
+    COLOR_COMMANDS[GREEN] = 'changeaudiotrack';
+    COLOR_COMMANDS[YELLOW] = 'togglestats';
+    COLOR_COMMANDS[BLUE] = 'changezoom';
+
+    var supportedKeys;
+
+    function isKeySupported(keyName) {
+        if (supportedKeys === undefined) {
+            supportedKeys = T.tryCall('tvinputdevice.getSupportedKeys', function () {
+                return tizen.tvinputdevice.getSupportedKeys().map(function (key) {
+                    return key.name;
+                });
+            }, null);
+        }
+
+        // Assume supported, if the list is not available
+        return !supportedKeys || supportedKeys.indexOf(keyName) !== -1;
+    }
+
+    function registerKey(keyName) {
+        return T.tryCall('tvinputdevice.registerKey(' + keyName + ')', function () {
+            tizen.tvinputdevice.registerKey(keyName);
+            return true;
+        }, false);
+    }
+
+    function registerKeys(keyNames) {
+        var keys = keyNames.filter(isKeySupported);
+
+        if (!keys.length) {
+            return;
+        }
+
+        function registerOneByOne() {
+            keys.forEach(registerKey);
+        }
+
+        if (typeof tizen.tvinputdevice.registerKeyBatch !== 'function') {
+            registerOneByOne();
+            return;
+        }
+
+        try {
+            tizen.tvinputdevice.registerKeyBatch(keys, null, function (err) {
+                console.warn('[Tizen] tvinputdevice.registerKeyBatch failed', err);
+                registerOneByOne();
+            });
+        } catch (err) {
+            console.warn('[Tizen] tvinputdevice.registerKeyBatch failed', err);
+            registerOneByOne();
+        }
+    }
+
+    var isPlayPauseRegistered = false;
+
+    function setPlayPauseKeyRegistered(register) {
+        if (register === isPlayPauseRegistered || !isKeySupported(PLAY_PAUSE_KEY)) {
+            return;
+        }
+
+        if (register) {
+            isPlayPauseRegistered = registerKey(PLAY_PAUSE_KEY);
+        } else {
+            T.tryCall('tvinputdevice.unregisterKey(' + PLAY_PAUSE_KEY + ')', function () {
+                tizen.tvinputdevice.unregisterKey(PLAY_PAUSE_KEY);
+            });
+            isPlayPauseRegistered = false;
+        }
+    }
+
+    function isPlaybackPage() {
+        return location.hash.indexOf('/queue') !== -1 || location.hash.indexOf('/video') !== -1;
+    }
+
+    function updateKeys() {
+        // Disable on-screen playback control, if available on the page
+        setPlayPauseKeyRegistered(isPlaybackPage());
+    }
+
+    window.addEventListener('load', function () {
+        registerKeys(MEDIA_KEYS.concat(EXTRA_KEYS));
+        updateKeys();
+    });
+
+    window.addEventListener('viewshow', updateKeys);
+
+    // jellyfin-web doesn't recognize the 'MediaPause' key of Tizen. Forward it as a 'Pause' key.
+    function forwardMediaPause(e) {
+        var pauseEvent = T.tryCall('KeyboardEvent', function () {
+            return new KeyboardEvent('keydown', {
+                key: 'Pause',
+                code: 'Pause',
+                bubbles: true,
+                cancelable: true
+            });
+        });
+
+        if (!pauseEvent) {
+            return false;
+        }
+
+        (e.target || document.body).dispatchEvent(pauseEvent);
+        return true;
+    }
+
+    function isPlayingVideo() {
+        var web = T.web;
+        return !!(web && web.playbackManager && T.tryCall('isPlayingVideo', function () {
+            return web.playbackManager.isPlayingVideo();
+        }, false));
+    }
+
+    function isTyping() {
+        var element = document.activeElement;
+        return !!element && (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA');
+    }
+
+    // Action for a key during video playback, or null
+    function videoKeyAction(keyCode) {
+        var web = T.web;
+        var command = COLOR_COMMANDS[keyCode];
+
+        if (command) {
+            return function () {
+                web.inputManager.handleCommand(command);
+            };
+        }
+
+        if (keyCode === CHANNEL_UP || keyCode === CHANNEL_DOWN) {
+            return function () {
+                web.inputManager.handleCommand(keyCode === CHANNEL_UP ? 'channelup' : 'channeldown');
+            };
+        }
+
+        if (keyCode >= 48 && keyCode <= 57) {
+            return function () {
+                web.playbackManager.seekPercent((keyCode - 48) * 10);
+            };
+        }
+
+        return null;
+    }
+
+    window.addEventListener('keydown', function (e) {
+        var handled = false;
+
+        if (e.keyCode === MEDIA_PAUSE && e.code !== 'Pause') {
+            handled = forwardMediaPause(e);
+        } else if (T.web && T.web.inputManager && isPlayingVideo() && !isTyping()) {
+            var action = videoKeyAction(e.keyCode);
+
+            if (action) {
+                T.tryCall('key ' + e.keyCode, action);
+                handled = true;
+            }
+        }
+
+        if (handled) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+        }
+    }, true);
+})(window.JellyfinTizen);

@@ -1,0 +1,14 @@
+[
+  "core.js",
+  "log.js",
+  "device.js",
+  "profile.js",
+  "discovery.js",
+  "keys.js",
+  "screensaver.js",
+  "lifecycle.js",
+  "avplay.js",
+  "settings.js",
+  "ui.js",
+  "shell.js"
+]

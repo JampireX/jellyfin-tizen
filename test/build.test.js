@@ -53,12 +53,18 @@ test('injects CSP first and the scripts before the main bundle', async t => {
 
     assert.ok(result.html.startsWith(`<!doctype html><html dir="ltr"><head><meta http-equiv="Content-Security-Policy" content="${CSP}">`), result.html);
 
-    const order = ['runtime.bundle.js', '$WEBAPIS/webapis/webapis.js', 'window.appMode=\'cordova\'', '../tizen.js', 'main.jellyfin.bundle.js', 'serviceworker.js']
+    const modules = JSON.parse(fs.readFileSync(path.join(ROOT, 'tizen', 'modules.json'), 'utf8'));
+    const order = ['runtime.bundle.js', '$WEBAPIS/webapis/webapis.js', 'window.appMode=\'cordova\'',
+        ...modules.map(m => `../tizen/${m}`), 'main.jellyfin.bundle.js', 'serviceworker.js']
         .map(s => result.html.indexOf(s));
     assert.ok(order.every(i => i !== -1), 'all scripts present');
     assert.deepStrictEqual(order, [...order].sort((a, b) => a - b), 'scripts in order');
     assert.match(result.html, /<script src="\$WEBAPIS\/webapis\/webapis\.js"><\/script>/, 'webapis.js is not deferred');
-    assert.match(result.html, /<script src="\.\.\/tizen\.js" defer><\/script>/, 'tizen.js is deferred');
+    for (const m of modules) {
+        assert.ok(result.html.includes(`<script src="../tizen/${m}" defer></script>`), `${m} is deferred`);
+    }
+    assert.strictEqual(modules[0], 'core.js', 'the core module first');
+    assert.strictEqual(modules.at(-1), 'shell.js', 'NativeShell last');
 });
 
 test('copies all assets except index.html unchanged', async t => {
@@ -69,7 +75,7 @@ test('copies all assets except index.html unchanged', async t => {
     assert.doesNotMatch(result.output, /USE_SYSTEM_FONTS/, 'no warning for a few fonts');
 });
 
-test('defers the main bundle, so that it runs after tizen.js', async t => {
+test('defers the main bundle, so that it runs after the adapter modules', async t => {
     const dir = tmpDir(t);
     const index = '<!doctype html><html><head><script src="main.jellyfin.bundle.js"></script></head><body></body></html>';
     const result = await build(dir, makeWeb(dir, { index }));

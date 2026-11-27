@@ -1,118 +1,18 @@
-// Tests for tizen.js with mocked Tizen/Samsung APIs
-import fs from 'node:fs';
+// Tests for the adapter modules (tizen/) with a fake TV: device, profile options, keys, screensaver, lifecycle, UI,
+// server discovery. AVPlay, logs, settings and the new remote keys are tested in tizen-*.test.js.
 import assert from 'node:assert';
 import { test } from 'node:test';
-import { JSDOM } from 'jsdom';
 
-const SRC = fs.readFileSync(new URL('../tizen.js', import.meta.url), 'utf8');
+import { makeEnv, plain, SOURCES } from './helpers/tv.js';
 
-function makeEnv(opts = {}) {
-    const dom = new JSDOM('<!doctype html><html class="layout-tv"><head></head><body></body></html>', {
-        runScripts: 'outside-only',
-        url: 'http://localhost/www/index.html#/home'
-    });
-    const w = dom.window;
-    const log = { registered: [], batch: null, unregistered: [], screensaver: [], launched: [], reloads: 0, properties: [] };
-
-    for (const [key, value] of Object.entries(opts.localStorage || {})) w.localStorage.setItem(key, value);
-
-    Object.defineProperty(w, 'innerWidth', { value: opts.innerWidth || 1920, configurable: true });
-    Object.defineProperty(w, 'innerHeight', { value: opts.innerHeight || 1080, configurable: true });
-    w.console = { log() {}, warn() {}, debug() {}, error: console.error };
-
-    const supported = opts.supportedKeys || ['MediaPlay', 'MediaPause', 'MediaStop', 'MediaTrackPrevious', 'MediaTrackNext', 'MediaRewind', 'MediaFastForward', 'MediaPlayPause'];
-
-    w.tizen = {
-        application: {
-            getCurrentApplication: () => ({ appInfo: { version: '12.4.0' }, exit() { if (opts.exitThrows) throw new Error('exit'); log.exited = true; } }),
-            launchAppControl: (ctrl, id, ok, err) => {
-                if (opts.launchThrows) throw new Error('NotFoundError');
-                log.launched.push(ctrl);
-            }
-        },
-        ApplicationControl: function (op, uri) { this.operation = op; this.uri = uri; },
-        systeminfo: {
-            getPropertyValue: (prop, ok, err) => {
-                log.properties.push(prop);
-                if (opts.getPropertyValue) return opts.getPropertyValue(prop, ok, err);
-                if (prop === 'PANEL') setTimeout(() => ok({ panelWidth: 3840, panelHeight: 2160 }), 1);
-                else setTimeout(() => ok({ resolutionWidth: 1920, resolutionHeight: 1080 }), 1);
-            }
-        },
-        tvinputdevice: {
-            getSupportedKeys: () => supported.map((name, i) => ({ name, code: 1000 + i })),
-            registerKey: name => {
-                if (!supported.includes(name)) throw new Error('InvalidValuesError');
-                log.registered.push(name);
-            },
-            registerKeyBatch: opts.noBatch ? undefined : (names, ok, err) => {
-                log.batch = names.slice();
-                if (opts.batchFails) err(new Error('InvalidValuesError'));
-            },
-            unregisterKey: name => { log.unregistered.push(name); }
-        }
-    };
-
-    if (opts.webapis !== false) {
-        w.webapis = {
-            productinfo: {
-                getRealModel: () => 'QE65S95D',
-                getModel: () => 'S95D',
-                isUdPanelSupported: () => true,
-                is8KPanelSupported: () => false
-            },
-            avinfo: { isHdrTvSupport: () => opts.hdr !== undefined ? opts.hdr : true },
-            appcommon: {
-                AppCommonScreenSaverState: { SCREEN_SAVER_OFF: 0, SCREEN_SAVER_ON: 1 },
-                setScreenSaver: state => { log.screensaver.push(state); }
-            }
-        };
-
-        if (opts.noAppcommon) delete w.webapis.appcommon;
-        if (opts.network) {
-            w.webapis.network = {
-                getIp: () => { if (opts.network.throws) throw new Error('SecurityError'); return opts.network.ip; },
-                getSubnetMask: () => opts.network.mask
-            };
-        }
-    }
-
-    // Fake XMLHttpRequest for the server discovery: opts.servers maps a host to the /System/Info/Public answer
-    log.probes = [];
-    log.maxInFlight = 0;
-    let inFlight = 0;
-    w.XMLHttpRequest = class {
-        open(method, url) { this.url = url; }
-        send() {
-            const host = new URL(this.url).hostname;
-            const answer = (opts.servers || {})[host];
-            log.probes.push(this.url);
-            inFlight++;
-            log.maxInFlight = Math.max(log.maxInFlight, inFlight);
-            const finish = handler => { inFlight--; handler && handler.call(this); };
-            setTimeout(() => {
-                if (answer === undefined || answer === 'timeout') return finish(this.ontimeout);
-                if (answer === 'error') return finish(this.onerror);
-                this.status = answer.status || 200;
-                this.responseText = typeof answer.body === 'string' ? answer.body : JSON.stringify(answer.body || answer);
-                finish(this.onload);
-            }, answer && answer.delay !== undefined ? answer.delay : 1);
-        }
-    };
-
-    // location.reload can't be mocked in jsdom; replace the call target
-    const src = SRC.replace('location.reload();', 'window.__reload();');
-    w.__reload = () => { log.reloads++; };
-
-    w.eval(src);
-    return { w, log };
-}
+// Root discovery probes of HTTP port 8096
+const httpProbes = log => log.requests.filter(u => /^http:\/\/[\d.]+:8096\/System\/Info\/Public$/.test(u));
 
 test('init resolves and reports PANEL resolution', async () => {
     const { w } = makeEnv();
     assert.strictEqual(w.NativeShell.AppHost.screen(), null);
     const info = await w.NativeShell.AppHost.init();
-    assert.strictEqual(info.appVersion, '12.4.0');
+    assert.strictEqual(info.appVersion, '12.4.700');
     assert.strictEqual(info.deviceName, 'Samsung Smart TV (QE65S95D)');
     assert.deepStrictEqual({ ...w.NativeShell.AppHost.screen() }, { width: 3840, height: 2160 });
 });
@@ -237,46 +137,73 @@ test('screensaver is disabled during playback and restored after', () => {
     assert.deepStrictEqual(log.screensaver, [0, 1]);
 });
 
-test('lifecycle: pause on hide, reload after long hide without playback', () => {
-    const { w, log } = makeEnv();
+function visibility(w) {
     let hidden = false;
-    Object.defineProperty(w.document, 'hidden', { get: () => hidden });
-    const realNow = w.Date.now;
     let now = 1000000;
+    Object.defineProperty(w.document, 'hidden', { get: () => hidden });
     w.Date.now = () => now;
+    return {
+        hide() { hidden = true; w.document.dispatchEvent(new w.Event('visibilitychange')); },
+        show(afterMs) { now += afterMs; hidden = false; w.document.dispatchEvent(new w.Event('visibilitychange')); }
+    };
+}
+
+// A visible list of Jellyfin Web (emby-itemscontainer) that counts its refreshes
+function itemsContainer(w, visible = true) {
+    const list = w.document.createElement('div');
+    list.className = 'itemsContainer';
+    list.refreshes = 0;
+    list.refreshItems = () => { list.refreshes++; };
+    Object.defineProperty(list, 'offsetParent', { get: () => (visible ? w.document.body : null) });
+    w.document.body.appendChild(list);
+    return list;
+}
+
+test('lifecycle: pause on hide; after 15 min refresh the page in place, after 6 h reload', () => {
+    const { w, log } = makeEnv();
+    const v = visibility(w);
+    const refreshNeeded = [];
+    w.Events = { trigger: (obj, type) => refreshNeeded.push(type) };
+    const shown = itemsContainer(w);
+    const hiddenList = itemsContainer(w, false);
 
     const a = makeMedia(w, 'audio');
     a.setAttribute('src', 'http://server/audio');
     a.__play();
 
-    hidden = true; w.document.dispatchEvent(new w.Event('visibilitychange'));
+    v.hide();
     assert.strictEqual(a.paused, true, 'media paused on hide');
-    now += 60 * 60 * 1000;
-    hidden = false; w.document.dispatchEvent(new w.Event('visibilitychange'));
-    assert.strictEqual(log.reloads, 0, 'no reload with loaded media');
+    v.show(10 * 60 * 60 * 1000);
+    assert.strictEqual(log.reloads, 0, 'nothing while media is loaded');
+    assert.strictEqual(shown.refreshes, 0);
 
     a.removeAttribute('src');
-    hidden = true; w.document.dispatchEvent(new w.Event('visibilitychange'));
-    now += 60 * 1000;
-    hidden = false; w.document.dispatchEvent(new w.Event('visibilitychange'));
-    assert.strictEqual(log.reloads, 0, 'no reload after short hide');
+    v.hide();
+    v.show(60 * 1000);
+    assert.strictEqual(shown.refreshes, 0, 'nothing after a short hide');
 
-    hidden = true; w.document.dispatchEvent(new w.Event('visibilitychange'));
-    now += 16 * 60 * 1000;
-    hidden = false; w.document.dispatchEvent(new w.Event('visibilitychange'));
-    assert.strictEqual(log.reloads, 1, 'reload after long hide');
-    w.Date.now = realNow;
+    v.hide();
+    v.show(16 * 60 * 1000);
+    assert.strictEqual(log.reloads, 0, 'no reload');
+    assert.strictEqual(shown.refreshes, 1, 'visible lists refreshed');
+    assert.strictEqual(hiddenList.refreshes, 0, 'hidden lists untouched');
+    assert.deepStrictEqual(refreshNeeded, ['REFRESH_NEEDED'], 'cached items invalidated');
+
+    v.hide();
+    v.show(7 * 60 * 60 * 1000);
+    assert.strictEqual(log.reloads, 1, 'reload after a long hide (e.g. overnight)');
+    assert.strictEqual(shown.refreshes, 1);
 });
 
 test('UI scale: no-op at 1080p, scaled above (8K with fullscreen), portrait-safe', () => {
     let { w } = makeEnv();
-    assert.strictEqual(w.document.querySelectorAll('style').length, 0);
+    assert.strictEqual(w.document.querySelectorAll('#tizenUiScale').length, 0);
     ({ w } = makeEnv({ innerWidth: 3840, innerHeight: 2160 }));
-    assert.strictEqual(w.document.querySelector('style').textContent, 'html.layout-tv{font-size:250.00%}');
+    assert.strictEqual(w.document.querySelector('#tizenUiScale').textContent, 'html.layout-tv{font-size:250.00%}');
     ({ w } = makeEnv({ innerWidth: 2560, innerHeight: 1080 }));
-    assert.strictEqual(w.document.querySelectorAll('style').length, 0, '21:9 not scaled');
+    assert.strictEqual(w.document.querySelectorAll('#tizenUiScale').length, 0, '21:9 not scaled');
     ({ w } = makeEnv({ innerWidth: 1080, innerHeight: 1920 }));
-    assert.strictEqual(w.document.querySelectorAll('style').length, 0, 'portrait not scaled');
+    assert.strictEqual(w.document.querySelectorAll('#tizenUiScale').length, 0, 'portrait not scaled');
 });
 
 test('openUrl launches the browser app control', () => {
@@ -302,11 +229,7 @@ test('device name falls back to the model or a generic name', () => {
     assert.strictEqual(w.NativeShell.AppHost.deviceName(), 'Samsung Smart TV (QE65S95D)');
     assert.strictEqual(makeEnv({ webapis: false }).w.NativeShell.AppHost.deviceName(), 'Samsung Smart TV');
 
-    const env = makeEnv();
-    env.w.webapis.productinfo.getRealModel = () => { throw new Error('SecurityError'); };
-    // Name is computed at startup: recreate with a failing getRealModel
-    const src = SRC.replace('location.reload();', 'window.__reload();');
-    env.w.eval(src);
+    const env = makeEnv({ productinfo: { getRealModel: () => { throw new Error('SecurityError'); } } });
     assert.strictEqual(env.w.NativeShell.AppHost.deviceName(), 'Samsung Smart TV (S95D)');
 });
 
@@ -398,23 +321,21 @@ test('lifecycle: no reload on the video page even after a long hide', () => {
 
 test('UI scale follows window resizes', () => {
     const { w } = makeEnv();
-    assert.strictEqual(w.document.querySelectorAll('style').length, 0);
+    assert.strictEqual(w.document.querySelectorAll('#tizenUiScale').length, 0);
 
     Object.defineProperty(w, 'innerWidth', { value: 7680, configurable: true });
     Object.defineProperty(w, 'innerHeight', { value: 4320, configurable: true });
     w.dispatchEvent(new w.Event('resize'));
-    assert.strictEqual(w.document.querySelector('style').textContent, 'html.layout-tv{font-size:500.00%}');
+    assert.strictEqual(w.document.querySelector('#tizenUiScale').textContent, 'html.layout-tv{font-size:500.00%}');
 
     Object.defineProperty(w, 'innerWidth', { value: 1920, configurable: true });
     Object.defineProperty(w, 'innerHeight', { value: 1080, configurable: true });
     w.dispatchEvent(new w.Event('resize'));
-    assert.strictEqual(w.document.querySelector('style').textContent, '', 'scale removed');
+    assert.strictEqual(w.document.querySelector('#tizenUiScale').textContent, '', 'scale removed');
 });
 
 // Server discovery
 
-// Values from the jsdom window belong to another realm: compare plain copies
-const plain = v => JSON.parse(JSON.stringify(v));
 
 const JELLYFIN = (id, name) => ({ Id: id, ServerName: name, ProductName: 'Jellyfin Server', Version: '12.4.0', LocalAddress: 'http://172.17.0.2:8096' });
 
@@ -434,9 +355,9 @@ test('findServers probes the /24 subnet of the TV and returns Jellyfin servers a
 
     assert.deepStrictEqual(plain(servers), [{ Id: 'srv1', Name: 'NAS', Address: 'http://192.168.2.10:8096', Version: '12.4.0' }],
         'the address that answered, not LocalAddress (may be a Docker address)');
-    assert.strictEqual(log.probes.length, 253, '.1 to .254 without the TV');
-    assert.ok(log.probes.every(u => /^http:\/\/192\.168\.2\.\d+:8096\/System\/Info\/Public$/.test(u)));
-    assert.ok(!log.probes.includes('http://192.168.2.150:8096/System/Info/Public'), 'not the TV itself');
+    assert.strictEqual(httpProbes(log).length, 253, '.1 to .254 without the TV');
+    assert.ok(httpProbes(log).every(u => u.startsWith('http://192.168.2.')));
+    assert.ok(!log.requests.some(u => u.includes('192.168.2.150')), 'not the TV itself');
     assert.ok(log.maxInFlight <= 128, `at most 128 probes at once (${log.maxInFlight})`);
 });
 
@@ -448,7 +369,7 @@ test('findServers: subnet limits', async () => {
     ]) {
         const { w, log } = makeEnv({ network: { ip: '10.0.0.150', mask } });
         await w.NativeShell.findServers(5000);
-        const hosts = log.probes.map(u => new URL(u).hostname);
+        const hosts = httpProbes(log).map(u => new URL(u).hostname);
         assert.strictEqual(hosts.length, count, mask);
         assert.strictEqual(hosts[0], first, mask);
         assert.strictEqual(hosts.at(-1), last, mask);
@@ -474,7 +395,7 @@ test('findServers falls back to SystemInfo when the Network API is not available
 test('findServers without a network returns nothing and probes nothing', async () => {
     const { w, log } = makeEnv({ webapis: false, getPropertyValue: (prop, ok, err) => err(new Error('NotSupportedError')) });
     assert.deepStrictEqual(plain(await w.NativeShell.findServers(1000)), []);
-    assert.strictEqual(log.probes.length, 0);
+    assert.strictEqual(log.requests.length, 0);
 });
 
 test('findServers returns what was found by the timeout, the scan goes on and is reused', async () => {
@@ -493,13 +414,12 @@ test('findServers returns what was found by the timeout, the scan goes on and is
 
     const second = await w.NativeShell.findServers(5000);
     assert.deepStrictEqual(plain(second.map(s => s.Id)).sort(), ['fast', 'slow']);
-    assert.strictEqual(log.probes.length, 253, 'the same scan, not a new one');
+    assert.strictEqual(httpProbes(log).length, 253, 'the same scan, not a new one');
 });
 
 test('the scan starts on load; a later findServers within the timeout window answers at once', async () => {
     const { w, log } = makeEnv({ network: { ip: '192.168.2.150', mask: '255.255.255.0' }, servers: { '192.168.2.10': JELLYFIN('a', 'A') } });
     w.dispatchEvent(new w.Event('load'));
-    assert.ok(log.probes.length > 0 || true);
     await new Promise(r => setTimeout(r, 50));
     const t0 = Date.now();
     const servers = await w.NativeShell.findServers(1000);
@@ -559,7 +479,9 @@ test('other pages are not changed', () => {
     assert.strictEqual(page.querySelector('.tizenFoundServers'), null);
 });
 
-test('tizen.js is ES5 (old TVs run Chromium 47)', async () => {
+test('the adapter modules are ES5 (old TVs run Chromium 47)', async () => {
     const { parse } = await import('acorn');
-    assert.doesNotThrow(() => parse(SRC, { ecmaVersion: 5 }));
+    for (const [name, source] of Object.entries(SOURCES)) {
+        assert.doesNotThrow(() => parse(source, { ecmaVersion: 5 }), name);
+    }
 });
