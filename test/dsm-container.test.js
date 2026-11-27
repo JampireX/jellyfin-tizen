@@ -11,7 +11,7 @@ const SCRIPT = path.join(ROOT, 'tools/dsm/container/install.sh');
 const CONFIG = '<widget version="12.4.0"><tizen:application id="AprZAARz4r.Jellyfin" package="AprZAARz4r" required_version="2.3"/></widget>';
 const INSTALL_OK = 'app_id[AprZAARz4r.Jellyfin] install completed\nInstalled the package: Id(AprZAARz4r.Jellyfin)\nTizen application is successfully installed.';
 
-function setup(t, { devices, installOutput = INSTALL_OK, certs = false, deviceProfile = false } = {}) {
+function setup(t, { devices, installOutput = INSTALL_OK, certs = false, certFiles = ['author.p12', 'distributor.p12'], deviceProfile = false } = {}) {
     const dir = tmpDir(t);
     const bin = path.join(dir, 'bin');
     const calls = path.join(dir, 'calls.log');
@@ -24,8 +24,7 @@ function setup(t, { devices, installOutput = INSTALL_OK, certs = false, devicePr
 
     if (certs) {
         fs.mkdirSync(certsDir);
-        fs.writeFileSync(path.join(certsDir, 'author.p12'), 'a');
-        fs.writeFileSync(path.join(certsDir, 'distributor.p12'), 'd');
+        for (const file of certFiles) fs.writeFileSync(path.join(certsDir, file), file[0]);
         if (deviceProfile) fs.writeFileSync(path.join(certsDir, 'device-profile.xml'), '<p/>');
     }
 
@@ -44,11 +43,12 @@ case "$1" in
         ls "$src" > "${dir}/signed-files"
         touch "$src/author-signature.xml"
         echo wgt > "$out/Jellyfin.wgt" ;;
-    install) cat "${dir}/install-output" ;;
+    install) [ ! -f "${dir}/install-hangs" ] || exec sleep 30; cat "${dir}/install-output" ;;
     uninstall) [ ! -f "${dir}/installed" ] && echo "The package is not exist." || printf 'app_id[%s] uninstall completed\\n' "$3" ;;
 esac`);
     fakeBin(bin, 'sdb', `
 echo "sdb $*" >> "${calls}"
+[ "$1" != connect ] || [ ! -f "${dir}/connect-hangs" ] || exec sleep 30
 [ "$1" != -s ] || [ "$3" != push ] || [ ! -f "${dir}/push-fails" ] || { echo "error: failed to close: Permission denied" >&2; exit 1; }
 [ "$1" != devices ] || cat "${dir}/devices"`);
 
@@ -154,6 +154,36 @@ test('a password that does not open the keystore fails before packaging', async 
 
     r = await run('bash', [SCRIPT], { env: { ...s.env, AUTHOR_PASSWORD: 'Right-Pass1', DISTRIBUTOR_PASSWORD: 'Right-Pass1' } });
     assert.strictEqual(r.code, 0, r.stderr);
+});
+
+test('certificate files missing in the container: a clear error (CERTS_DIR outside WORK_DIR in Docker mode)', async t => {
+    const s = setup(t, { certs: true, certFiles: ['distributor.p12'] });
+    const r = await run('bash', [SCRIPT], { env: { ...s.env, AUTHOR_PASSWORD: 'x' } });
+
+    assert.strictEqual(r.code, 1);
+    assert.match(r.stderr, new RegExp(`author\\.p12 not found in ${s.certsDir}: is CERTS_DIR under WORK_DIR in Docker mode\\?`));
+    assert.ok(!readLines(s.calls).some(c => c.startsWith('tizen package')), 'no packaging');
+});
+
+test('a TV that stops answering: the sdb and Tizen CLI calls have time limits', async t => {
+    // sdb connect hangs: given up, the TV is not connected
+    let s = setup(t, { devices: 'List of devices attached\n' });
+    fs.writeFileSync(path.join(s.dir, 'connect-hangs'), '');
+    let begin = Date.now();
+    let r = await run('bash', [SCRIPT], { env: { ...s.env, SDB_TIMEOUT: '1' } });
+    assert.strictEqual(r.code, 1);
+    assert.match(r.stderr, /Can't connect to the TV/);
+    assert.ok(Date.now() - begin < 15000, 'not waiting for the hang');
+
+    // tizen install hangs
+    s = setup(t);
+    fs.writeFileSync(path.join(s.dir, 'install-hangs'), '');
+    begin = Date.now();
+    r = await run('bash', [SCRIPT], { env: { ...s.env, TIZEN_TIMEOUT: '1' } });
+    assert.strictEqual(r.code, 1);
+    assert.match(r.stderr, /Installation timed out/);
+    assert.ok(Date.now() - begin < 15000, 'not waiting for the hang');
+    assert.ok(readLines(s.calls).includes('sdb disconnect 192.168.1.50'));
 });
 
 test('a failed packaging shows the CLI log without the passwords', async t => {
@@ -308,10 +338,20 @@ test('duid: command follows the capabilities, like the Certificate Manager', asy
 });
 
 test('duid: parses a `duid:` line and normalizes the value', async t => {
-    const s = setupDuid(t, { output: '\nmodel: X\nDUID: "abc-12#3"\n' });
+    const s = setupDuid(t, { output: '\nmodel: X\nDUID: "abc-12#3defg"\n' });
     const r = await run('bash', [DUID_SCRIPT], { env: s.env });
     assert.strictEqual(r.code, 0, r.stderr);
-    assert.strictEqual(r.stdout, 'ABC-12#3\n');
+    assert.strictEqual(r.stdout, 'ABC-12#3DEFG\n');
+});
+
+test('duid: a one-word message of sdb or the TV is not taken for a DUID', async t => {
+    for (const output of ['closed\n', 'error\n', 'PERMISSIONDENIED\n', 'A1B2C3\n']) {
+        const s = setupDuid(t, { output });
+        const r = await run('bash', [DUID_SCRIPT], { env: s.env });
+        assert.strictEqual(r.code, 1, output);
+        assert.match(r.stderr, /Can't read the DUID/);
+        assert.strictEqual(r.stdout, '');
+    }
 });
 
 test('duid: fails on garbage or a disconnected TV', async t => {

@@ -6,12 +6,20 @@ TV_API_PORT="${JELLYFIN_TIZEN_TV_API_PORT:-8001}" # the override is for tests on
 # Check whether the TV `ip` is ready for installing `app_id`.
 # Returns 0 if ready. Otherwise returns 1 and sets TV_STATUS to the reason.
 tv_ready() {
-    local ip="$1" app_id="$2" info dev_mode dev_ip local_ips app
+    local ip="$1" app_id="$2" info power dev_mode dev_ip local_ips app
 
     TV_STATUS=""
 
     if ! info="$(curl -fsS --max-time 3 "http://$ip:$TV_API_PORT/api/v2/" 2>/dev/null)"; then
         TV_STATUS="off or unreachable"
+        return 1
+    fi
+
+    # Newer TVs answer in network standby too, with "PowerState": "standby" (older ones have no such field)
+    power="$(json_value PowerState <<< "$info")"
+
+    if [ -n "$power" ] && [ "${power,,}" != on ]; then
+        TV_STATUS="in standby"
         return 1
     fi
 

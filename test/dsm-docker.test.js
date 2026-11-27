@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 
-import { fakeBin, readLines, ROOT, run, tmpDir } from './helpers/shell.js';
+import { fakeBin, readLines, ROOT, run, start, tmpDir, waitFor, workflowStep } from './helpers/shell.js';
 
 const WRAPPER = path.join(ROOT, 'tools/dsm/docker/updater.sh');
 const ENTRYPOINT = path.join(ROOT, 'tools/dsm/docker/entrypoint.sh');
@@ -95,6 +95,30 @@ test('updater: TV_IP is required, except for --help and --test-notify', async t 
     assert.deepStrictEqual(s.parse(r).args, ['--help']);
 });
 
+test('updater: update channel, Wake-on-LAN hours and MAC addresses', async t => {
+    const s = setupWrapper(t);
+    const r = await s.wrap({
+        TV_IP: '192.168.2.150',
+        UPDATE_CHANNEL: 'release',
+        WAKE_HOURS: '3-5',
+        TV_MAC: '192.168.2.150=aa:bb:cc:dd:ee:ff, 192.168.2.151=11-22-33-44-55-66'
+    });
+    assert.strictEqual(r.code, 0, r.stderr);
+    assert.deepStrictEqual(s.parse(r).args, [
+        '--work', s.work, '--tv', '192.168.2.150', '--channel', 'release', '--wake', '3-5',
+        '--tv-mac', '192.168.2.150=aa:bb:cc:dd:ee:ff', '--tv-mac', '192.168.2.151=11-22-33-44-55-66'
+    ]);
+});
+
+test('updater: --pair-tv and --wake-test need no certificate', async t => {
+    const s = setupWrapper(t);
+    for (const option of ['--pair-tv', '--wake-test']) {
+        const r = await s.wrap({ TV_IP: '192.168.2.150' }, option);
+        assert.strictEqual(r.code, 0, r.stderr);
+        assert.strictEqual(r.stderr, '', option);
+    }
+});
+
 test('updater: --duid needs no certificate', async t => {
     const s = setupWrapper(t);
     const r = await s.wrap({ TV_IP: '192.168.2.150' }, '--duid');
@@ -105,7 +129,7 @@ test('updater: --duid needs no certificate', async t => {
 
 // entrypoint.sh
 
-function setupEntrypoint(t, { dockerInfo = true, mounts } = {}) {
+function setupEntrypoint(t, { dockerInfo = true, mounts, updaterBody } = {}) {
     const dir = tmpDir(t);
     const bin = path.join(dir, 'bin');
     const runs = path.join(dir, 'runs.log');
@@ -116,16 +140,19 @@ case "$1" in
     info) ${dockerInfo ? 'exit 0' : 'exit 1'} ;;
     inspect) printf '%s' "${mounts ?? `/var/run/docker.sock|/var/run/docker.sock\n${work}|${work}\n`}" ;;
 esac`);
-    const updater = fakeBin(bin, 'fake-updater', `echo run >> "${runs}"; exit 1`);
+    const updater = fakeBin(bin, 'fake-updater', updaterBody?.(runs) ?? `echo run >> "${runs}"; exit 1`);
 
-    const start = (env = {}) => run('bash', [ENTRYPOINT], {
-        env: {
-            PATH: `${bin}:${process.env.PATH}`, JELLYFIN_TIZEN_UPDATER: updater, JELLYFIN_TIZEN_ERROR_DELAY: '0',
-            JELLYFIN_TIZEN_MAX_RUNS: '3', CHECK_INTERVAL: '0', TV_IP: '192.168.2.150', WORK_DIR: work, ...env
-        }
+    const env = extra => ({
+        PATH: `${bin}:${process.env.PATH}`, JELLYFIN_TIZEN_UPDATER: updater, JELLYFIN_TIZEN_ERROR_DELAY: '0',
+        JELLYFIN_TIZEN_MAX_RUNS: '3', CHECK_INTERVAL: '0', TV_IP: '192.168.2.150', WORK_DIR: work, ...extra
     });
 
-    return { start, runs: () => readLines(runs).length };
+    return {
+        start: (extra = {}) => run('bash', [ENTRYPOINT], { env: env(extra) }),
+        background: (extra = {}) => start('bash', [ENTRYPOINT], { env: env(extra) }),
+        runs: () => readLines(runs).length,
+        lines: () => readLines(runs)
+    };
 }
 
 test('entrypoint: runs the updater repeatedly, failures don\'t stop it', async t => {
@@ -175,4 +202,76 @@ test('entrypoint: a renamed container only warns', async t => {
     assert.strictEqual(r.code, 0, r.stderr);
     assert.match(r.stderr, /Can't find the container 'jellyfin-tizen-updater'/);
     assert.strictEqual(s.runs(), 3);
+});
+
+test('entrypoint: TERM (docker stop) is passed to a running updater, and its cleanup is waited for', async t => {
+    // An updater that is installing: its TERM trap cleans up, which takes a moment
+    const s = setupEntrypoint(t, {
+        updaterBody: log => `
+echo started >> "${log}"
+sleep 30 > /dev/null 2>&1 &
+pid=$!
+trap 'kill $pid; sleep 1; echo cleaned up >> "${log}"; exit 130' TERM
+wait $pid`
+    });
+    const { child, result } = s.background({ JELLYFIN_TIZEN_MAX_RUNS: '0' });
+    await waitFor(() => s.lines().includes('started'), 'the updater');
+
+    const begin = Date.now();
+    child.kill('SIGTERM');
+    const r = await result;
+
+    assert.strictEqual(r.code, 0, r.stderr);
+    assert.ok(Date.now() - begin < 10000, 'stops at once, not after the updater finished');
+    assert.deepStrictEqual(s.lines(), ['started', 'cleaned up'], 'the cleanup finished before the entrypoint exited');
+});
+
+test('entrypoint: TERM between the runs and in the wait after a setup error stops at once', async t => {
+    let s = setupEntrypoint(t);
+    let bg = s.background({ JELLYFIN_TIZEN_MAX_RUNS: '0', CHECK_INTERVAL: '30' });
+    await waitFor(() => s.runs() === 1, 'the first run');
+    let begin = Date.now();
+    bg.child.kill('SIGTERM');
+    assert.strictEqual((await bg.result).code, 0);
+    assert.ok(Date.now() - begin < 10000);
+
+    s = setupEntrypoint(t);
+    bg = s.background({ TV_IP: '', JELLYFIN_TIZEN_ERROR_DELAY: '30' });
+    await waitFor(() => bg.output().stderr.includes('Set TV_IP'), 'the setup error');
+    begin = Date.now();
+    bg.child.kill('SIGTERM');
+    await bg.result;
+    assert.ok(Date.now() - begin < 10000);
+});
+
+test('compose.yaml gives the updater time to clean up on stop', () => {
+    const compose = fs.readFileSync(path.join(ROOT, 'tools/dsm/docker/compose.yaml'), 'utf8');
+    assert.match(compose, /^ {4}stop_grace_period: 2m$/m);
+});
+
+// The smoke test of the image in .github/workflows/updater-image.yml, with a fake docker
+
+test('updater-image workflow: the smoke test fails if the entrypoint does not fail without TV_IP', async t => {
+    const dir = tmpDir(t);
+    const bin = path.join(dir, 'bin');
+    fakeBin(bin, 'docker', `
+case "$*" in
+    *"--entrypoint updater"*) printf 'a\\nb\\nc\\n' ;;
+    *"--entrypoint sh"*) echo "tools ok" ;;
+    *) echo "ERROR: Set TV_IP (the address of the TV) in the environment of the container" >&2
+       [ -f "${dir}/broken" ] && exit 0 || exit 1 ;;
+esac`);
+    const script = path.join(dir, 'smoke.sh');
+    fs.writeFileSync(script, workflowStep(path.join(ROOT, '.github/workflows/updater-image.yml'), 'Smoke test', {
+        'steps.name.outputs.image': 'ghcr.io/x/jellyfin-tizen-updater', 'github.sha': 'abc', 'steps.name.outputs.publish': 'false'
+    }));
+    const smoke = () => run('bash', ['-e', script], { cwd: dir, env: { PATH: `${bin}:${process.env.PATH}` } });
+
+    let r = await smoke();
+    assert.strictEqual(r.code, 0, r.stderr);
+
+    // An image whose entrypoint explains the setup but doesn't fail: a restart policy wouldn't wait
+    fs.writeFileSync(path.join(dir, 'broken'), '');
+    r = await smoke();
+    assert.notStrictEqual(r.code, 0, 'the step fails');
 });

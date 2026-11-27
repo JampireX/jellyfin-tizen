@@ -11,10 +11,30 @@ CHECK_INTERVAL="${CHECK_INTERVAL:-60}"
 MAX_RUNS="${JELLYFIN_TIZEN_MAX_RUNS:-0}" # for tests
 UPDATER="${JELLYFIN_TIZEN_UPDATER:-updater}" # for tests
 
+UPDATER_PID=""
+
+# `docker stop` sends TERM to this script (PID 1, which has no default signal handlers): pass it on to a running
+# updater and wait for its cleanup (it removes the SDK container, the temporary files and the lock). bash runs a
+# trap only after a foreground command exits, so everything long runs in the background with `wait`.
+stop() {
+    trap '' TERM INT
+    if [ -n "$UPDATER_PID" ]; then
+        kill -TERM "$UPDATER_PID" 2>/dev/null
+        wait "$UPDATER_PID" 2>/dev/null
+    fi
+    # The sleep between the runs
+    # shellcheck disable=SC2046 # one PID per word
+    kill $(jobs -p) 2>/dev/null
+    exit 0
+}
+
+trap stop TERM INT
+
 die() {
     echo "ERROR: $*" >&2
     # Don't let a restart policy spin: wait before exiting
-    sleep "${JELLYFIN_TIZEN_ERROR_DELAY:-300}"
+    sleep "${JELLYFIN_TIZEN_ERROR_DELAY:-300}" &
+    wait $!
     exit 1
 }
 
@@ -39,12 +59,14 @@ fi
 
 echo "Jellyfin Tizen updater: TV ${TV_IP}, check every ${CHECK_INTERVAL} s, data in $WORK_DIR"
 
-trap 'exit 0' TERM INT
-
 runs=0
 
 while true; do
-    "$UPDATER" || true # errors are logged by the updater
+    # Errors are logged by the updater
+    "$UPDATER" &
+    UPDATER_PID=$!
+    wait "$UPDATER_PID"
+    UPDATER_PID=""
 
     runs=$((runs + 1))
     [ "$MAX_RUNS" = 0 ] || [ "$runs" -lt "$MAX_RUNS" ] || exit 0

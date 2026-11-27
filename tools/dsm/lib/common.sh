@@ -48,6 +48,59 @@ is_number() {
     [[ "$1" =~ ^[0-9]+$ ]]
 }
 
+# Run a command (an executable, not a shell function) with a time limit in seconds, so that one hang (a stuck
+# docker pull, a TV that stops answering) doesn't stop all updates. Uses `timeout` if there is one (coreutils in the
+# Docker image, most likely on DSM too), without a limit otherwise.
+# The command runs in the background and is waited for: bash runs a TERM/INT trap only after a foreground command
+# exits, with `wait` the trap runs at once and the cleanup stops the command (BG_PID, see stop_limited).
+# Returns 124 if the time is up.
+run_limited() {
+    local limit="$1" start="$SECONDS" rc=0
+    shift
+
+    if [ -z "${TIMEOUT_CHECKED:-}" ]; then
+        TIMEOUT_CHECKED=1
+        # With a grace period before KILL (coreutils, BusyBox 1.30+), plain, or none (old BusyBox: `timeout -t`)
+        if timeout -k 1 5 true >/dev/null 2>&1; then
+            TIMEOUT_CMD=(timeout -k 30)
+        elif timeout 5 true >/dev/null 2>&1; then
+            TIMEOUT_CMD=(timeout)
+        else
+            TIMEOUT_CMD=()
+        fi
+    fi
+
+    if [ ${#TIMEOUT_CMD[@]} -gt 0 ]; then
+        "${TIMEOUT_CMD[@]}" "$limit" "$@" &
+    else
+        "$@" &
+    fi
+
+    BG_PID=$!
+    wait "$BG_PID" || rc=$?
+    BG_PID=""
+
+    # 124 from coreutils; BusyBox passes on the status of the killed command, and after the grace period it's KILL
+    if [ "$rc" != 0 ] && [ ${#TIMEOUT_CMD[@]} -gt 0 ] && [ $((SECONDS - start)) -ge "$limit" ]; then
+        rc=124
+    fi
+
+    return "$rc"
+}
+
+# Stop the command of run_limited, if one is running (the cleanup on exit); `timeout` passes the signal on.
+# wait_stopped waits for it to exit, after the cleanup removed what it may wait for (its container).
+stop_limited() {
+    STOPPED_PID="${BG_PID:-}"
+    BG_PID=""
+    [ -z "$STOPPED_PID" ] || kill "$STOPPED_PID" 2>/dev/null || true
+}
+
+wait_stopped() {
+    [ -z "${STOPPED_PID:-}" ] || wait "$STOPPED_PID" 2>/dev/null || true
+    STOPPED_PID=""
+}
+
 require_root() {
     # The override is for tests only
     [ "$(id -u)" -eq 0 ] || [ "${JELLYFIN_TIZEN_ALLOW_NON_ROOT:-0}" = 1 ] || die "Run as root (Task Scheduler user: root)"

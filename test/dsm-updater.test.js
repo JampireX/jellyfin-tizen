@@ -2,35 +2,40 @@
 // of the TV API, the Jellyfin server and GitHub releases
 import assert from 'node:assert';
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { test } from 'node:test';
 
-import { fakeBin, readLines, ROOT, run, tmpDir } from './helpers/shell.js';
+import { fakeBin, readLines, ROOT, run, start, tmpDir, waitFor } from './helpers/shell.js';
 
 const UPDATER = path.join(ROOT, 'tools/dsm/jellyfin-tizen-updater.sh');
 const IMAGE = 'vitalets/tizen-webos-sdk:3.0';
 const TV1 = '127.0.0.1';
 const TV2 = '127.0.0.2';
 
-function makeRelease(dir, tizenId) {
+// A release as the Build workflow publishes it; `sha256` overrides PACKAGE_SHA256 (null: none, as in older builds)
+function makeRelease(dir, tizenId, { sha256 } = {}) {
     const pkg = path.join(dir, `pkg-${tizenId}`);
     fs.mkdirSync(path.join(pkg, 'www'), { recursive: true });
     fs.writeFileSync(path.join(pkg, 'config.xml'), '<widget version="12.4.0"><tizen:application id="AprZAARz4r.Jellyfin" package="AprZAARz4r"/></widget>');
     fs.writeFileSync(path.join(pkg, 'www', 'index.html'), 'x');
     const archive = path.join(dir, `pkg-${tizenId}.tar.gz`);
     assert.strictEqual(spawnSync('tar', ['-czf', archive, '-C', pkg, '.']).status, 0);
+    const tarball = fs.readFileSync(archive);
+    const sha = sha256 === undefined ? crypto.createHash('sha256').update(tarball).digest('hex') : sha256;
 
     return {
-        'build-info.env': `WEB_REF=v12.4\nWEB_SHA=websha\nWEB_VERSION=12.4.0\nTIZEN_ID=${tizenId}\nAPP_ID=AprZAARz4r.Jellyfin\nAPP_VERSION=12.4.0\n`,
-        'jellyfin-tizen.tar.gz': fs.readFileSync(archive)
+        'build-info.env': `WEB_REF=v12.4\nWEB_SHA=websha\nWEB_VERSION=12.4.0\nTIZEN_ID=${tizenId}\nAPP_ID=AprZAARz4r.Jellyfin\nAPP_VERSION=12.4.0\n`
+            + (sha === null ? '' : `PACKAGE_SHA256=${sha}\n`),
+        'jellyfin-tizen.tar.gz': tarball
     };
 }
 
-async function setup(t) {
+async function setup(t, { workName = 'work' } = {}) {
     const dir = tmpDir(t);
-    const work = path.join(dir, 'work');
+    const work = path.join(dir, workName);
     const bin = path.join(dir, 'bin');
     const fake = path.join(dir, 'fake');
     fs.mkdirSync(fake);
@@ -52,12 +57,29 @@ async function setup(t) {
             return state.server ? send(200, JSON.stringify({ Version: state.server })) : send(503);
         }
         if (req.url === '/api/v2/') {
-            if (!tv || tv.off) return send(503);
-            return send(200, JSON.stringify({ device: { developerMode: tv.devMode ?? '1', developerIP: tv.devIp ?? TV1 } }));
+            // Wake-on-LAN and the power key, through the fake socat and websocat
+            if (tv?.mac && fs.existsSync(path.join(fake, `woken-${tv.mac.replace(/:/g, '')}`))) {
+                fs.rmSync(path.join(fake, `woken-${tv.mac.replace(/:/g, '')}`));
+                tv.off = false;
+                tv.wakes = (tv.wakes ?? 0) + 1;
+            }
+            if (fs.existsSync(path.join(fake, `power-off-${ip}`))) {
+                fs.rmSync(path.join(fake, `power-off-${ip}`));
+                tv.off = true;
+                tv.powerOffs = (tv.powerOffs ?? 0) + 1;
+            }
+            // offAfter: answers that many times, then it's off
+            tv && (tv.checks = (tv.checks ?? 0) + 1);
+            if (!tv || tv.off || tv.checks > (tv.offAfter ?? Infinity)) return send(503);
+            return send(200, JSON.stringify({
+                device: { PowerState: tv.power ?? 'on', developerMode: tv.devMode ?? '1', developerIP: tv.devIp ?? TV1 }
+            }));
         }
         if (req.url.startsWith('/api/v2/applications/')) {
             return send(200, JSON.stringify({ running: true, visible: !!tv?.visible }));
         }
+        const latest = req.url.match(/^\/latest\/([^/]+)$/);
+        if (latest && state.latest?.[latest[1]]) return send(200, state.latest[latest[1]]);
         const m = req.url.match(/^\/dl\/([^/]+)\/([^/]+)$/);
         if (m && state.releases[m[1]]?.[m[2]]) return send(200, state.releases[m[1]][m[2]]);
         send(404);
@@ -67,17 +89,31 @@ async function setup(t) {
     t.after(() => server.close());
     const port = server.address().port;
 
-    // Fake docker: logs calls, keeps the image state in a file, `run` fails if fake/run-rc-<ip> exists
+    // Fake DSM notification tools (on PATH with dsm(ctx); in the Docker image they are only on the NAS)
+    const dsmBin = path.join(dir, 'dsm-bin');
+
+    // Fake docker: logs calls, keeps the image state in a file. Switches in fake/: pull-fails, pull-hangs,
+    // run-rc-<ip> (the installation fails with this code), run-hang-<ip>, on-run (a script run by an installation)
     fakeBin(bin, 'docker', `
 echo "docker $*" >> "${fake}/docker.log"
 case "$1" in
     info) exit 0 ;;
     image) [ -f "${fake}/image" ] ;;
-    pull) [ ! -f "${fake}/pull-fails" ] && touch "${fake}/image" ;;
+    pull) [ ! -f "${fake}/pull-hangs" ] || exec sleep 30; [ ! -f "${fake}/pull-fails" ] && touch "${fake}/image" ;;
     rmi) rm -f "${fake}/image" ;;
     rm) exit 0 ;;
     run)
-        case "$*" in *"--pid=host"*) echo "LEVEL=$LEVEL TITLE=$TITLE MESSAGE=$MESSAGE ARGS=$*" >> "${fake}/host-notify.log"; exit 0 ;; esac
+        case "$*" in *"--pid=host"*)
+            echo "LEVEL=$LEVEL TITLE=$TITLE MESSAGE=$MESSAGE ARGS=$*" >> "${fake}/host-notify.log"
+            # Like the updater image: the arguments go to its entrypoint, which wants TV_IP, unless --entrypoint
+            # replaces it. nsenter runs the script on the NAS: here the DSM tools are in dsm-bin.
+            case "$*" in
+                *" --entrypoint nsenter sha256:self -t 1 -m -u -i -n -p -- /bin/sh -c "*)
+                    script="\${@: -1}"
+                    exec sh -c "$(printf '%s' "$script" | sed "s|/usr/syno/bin/|${dsmBin}/|g")" ;;
+                *) echo "ERROR: Set TV_IP (the address of the TV) in the environment of the container" >&2; exit 1 ;;
+            esac ;;
+        esac
         ip="" pkg=""
         for a in "$@"; do
             case "$a" in TV_IP=*) ip="\${a#TV_IP=}" ;; *:/work/package:ro) pkg="\${a%:/work/package:ro}" ;; esac
@@ -85,13 +121,38 @@ case "$1" in
         echo "USE_CUSTOM_CERT=$USE_CUSTOM_CERT AUTHOR_PASSWORD=$AUTHOR_PASSWORD DISTRIBUTOR_PASSWORD=$DISTRIBUTOR_PASSWORD" >> "${fake}/run-env.log"
         case "$*" in *" /scripts/duid.sh") [ ! -f "${fake}/run-rc-$ip" ] || exit 1; echo "DUID-\${ip//./-}"; exit 0 ;; esac
         [ -f "$pkg/config.xml" ] || { echo "no package" >&2; exit 3; }
+        [ ! -f "${fake}/on-run" ] || bash "${fake}/on-run"
+        [ ! -f "${fake}/run-hang-$ip" ] || exec sleep 30
         [ ! -f "${fake}/run-rc-$ip" ] || exit "$(cat "${fake}/run-rc-$ip")"
         echo "Installed" ;;
 esac`);
     fakeBin(bin, 'uname', '[ "$1" = -m ] && echo x86_64 || /bin/uname "$@"');
 
-    // Fake DSM notification tools (only on PATH with ctx.withDsmTools())
-    const dsmBin = path.join(dir, 'dsm-bin');
+    // Fake socat: the Wake-on-LAN packet wakes the TV with its MAC address (unless fake/no-wake)
+    fakeBin(bin, 'socat', `
+echo "socat $*" >> "${fake}/socat.log"
+hex="$(od -An -tx1 -v | tr -d ' \\n')"
+echo "$hex" >> "${fake}/wol.log"
+[ -f "${fake}/no-wake" ] || touch "${fake}/woken-\${hex:12:12}"`);
+    // Fake websocat: Samsung's remote control API. Pairing (no token) answers the token of fake/tv-token if
+    // fake/allow-pair exists; with the token the power key turns the TV off.
+    fakeBin(bin, 'websocat', `
+echo "websocat $*" >> "${fake}/websocat.log"
+url="\${@: -1}"
+ip="\${url#wss://}"; ip="\${ip%%:*}"
+case "$url" in
+    *"&token="*)
+        if [ "\${url##*&token=}" != "$(cat "${fake}/tv-token" 2>/dev/null)" ]; then echo '{"event":"ms.channel.unauthorized"}'; exit 0; fi
+        echo '{"data":{"id":"1"},"event":"ms.channel.connect"}'
+        while IFS= read -r line; do case "$line" in *KEY_POWER*) touch "${fake}/power-off-$ip" ;; esac; done ;;
+    *)
+        if [ -f "${fake}/allow-pair" ]; then
+            echo "{\\"data\\":{\\"id\\":\\"1\\",\\"token\\":\\"$(cat "${fake}/tv-token")\\"},\\"event\\":\\"ms.channel.connect\\"}"
+        else
+            echo '{"event":"ms.channel.unauthorized"}'
+        fi ;;
+esac`);
+
     fakeBin(dsmBin, 'synodsmnotify', `echo "$*" >> "${fake}/synodsmnotify.log"`);
     fakeBin(dsmBin, 'synologset1', `echo "$*" >> "${fake}/synologset1.log"`);
 
@@ -106,18 +167,29 @@ esac`);
             requests.length = 0;
             fs.rmSync(path.join(fake, 'docker.log'), { force: true });
         },
+        args: args => ['--tv', TV1, '--server', `http://127.0.0.1:${port}`, '--work', work, ...args],
+        env: options => ({
+            PATH: `${bin}:${process.env.PATH}`,
+            JELLYFIN_TIZEN_ALLOW_NON_ROOT: '1',
+            JELLYFIN_TIZEN_TV_API_PORT: String(port),
+            JELLYFIN_TIZEN_RELEASES_URL: `http://127.0.0.1:${port}/dl`,
+            JELLYFIN_TIZEN_LATEST_URL: `http://127.0.0.1:${port}/latest`,
+            JELLYFIN_TIZEN_ARP_FILE: path.join(fake, 'arp'),
+            JELLYFIN_TIZEN_WAKE_WAIT: '4',
+            JELLYFIN_TIZEN_WAKE_POLL: '1',
+            JELLYFIN_TIZEN_WAKE_SETTLE: '0',
+            JELLYFIN_TIZEN_POWER_OFF_WAIT: '3',
+            ...options.env
+        }),
         // run('--opt', ...) or run({ env }, '--opt', ...)
         run(...args) {
             const options = typeof args[0] === 'object' ? args.shift() : {};
-            return run('bash', [UPDATER, '--tv', TV1, '--server', `http://127.0.0.1:${port}`, '--work', work, ...args], {
-                env: {
-                    PATH: `${bin}:${process.env.PATH}`,
-                    JELLYFIN_TIZEN_ALLOW_NON_ROOT: '1',
-                    JELLYFIN_TIZEN_TV_API_PORT: String(port),
-                    JELLYFIN_TIZEN_RELEASES_URL: `http://127.0.0.1:${port}/dl`,
-                    ...options.env
-                }
-            });
+            return run('bash', [UPDATER, ...ctx.args(args)], { env: ctx.env(options) });
+        },
+        // The same in the background: { child, result }
+        start(...args) {
+            const options = typeof args[0] === 'object' ? args.shift() : {};
+            return start('bash', [UPDATER, ...ctx.args(args)], { env: ctx.env(options) });
         }
     };
 
@@ -192,6 +264,8 @@ test('installs again when a new build is published', async t => {
 
 for (const [name, tv, status] of [
     ['the TV is off', { off: true }, 'off or unreachable'],
+    // Newer TVs answer the API in network standby
+    ['the TV is in standby', { power: 'standby' }, 'in standby'],
     ['Developer Mode is off', { devMode: '0' }, 'Developer Mode is off'],
     ['Host PC IP is not this NAS', { devIp: '10.9.9.9' }, 'Host PC IP is 10.9.9.9'],
     ['Jellyfin is on the screen', { visible: true }, 'Jellyfin is on the screen']
@@ -222,6 +296,24 @@ test('--install-when-visible installs even if Jellyfin is on the screen', async 
 
     assert.strictEqual(r.code, 0, r.stderr);
     assert.ok(fs.existsSync(path.join(ctx.work, 'state', `tv-${TV1}.installed`)));
+});
+
+test('a TV that is not ready any more right before the installation is skipped, not failed', async t => {
+    const ctx = await setup(t);
+    // Ready when the TVs are picked, off after the download and the image pull
+    ctx.state.tvs[TV1] = { offAfter: 1 };
+
+    const r = await ctx.run();
+
+    assert.strictEqual(r.code, 0, r.stderr);
+    assert.ok(!ctx.dockerCalls().some(c => c.includes('/scripts/install.sh')), 'not installed');
+    assert.ok(!fs.existsSync(path.join(ctx.work, 'state', `tv-${TV1}.failed`)), 'no failure recorded');
+    assert.ok(ctx.log().some(l => l.endsWith(`TV ${TV1}: off or unreachable, update to 12.4.0 is pending`)), ctx.log().join('\n'));
+    assertNoTraces(ctx);
+
+    ctx.state.tvs[TV1] = {};
+    assert.strictEqual((await ctx.run()).code, 0);
+    assert.ok(fs.existsSync(path.join(ctx.work, 'state', `tv-${TV1}.installed`)), 'installed on the next run');
 });
 
 test('failed installation: exit code 1, no retry until --install-retry passes', async t => {
@@ -271,6 +363,50 @@ test('server 12.4.0 uses tag v12.4.0, then v12.4; a missing build is reported', 
         ['/dl/jellyfin-tizen-v12.5.1/build-info.env']);
     assert.ok(ctx.log().some(l => l.includes("No build 'jellyfin-tizen-v12.5.1'")));
     assert.deepStrictEqual(ctx.dockerCalls(), []);
+});
+
+test('--install-retry with a leading zero is a decimal number', async t => {
+    const ctx = await setup(t);
+    fs.writeFileSync(path.join(ctx.fake, `run-rc-${TV1}`), '1');
+    assert.strictEqual((await ctx.run('--install-retry', '08')).code, 1);
+    ctx.reset();
+
+    const r = await ctx.run('--install-retry', '08');
+
+    assert.strictEqual(r.code, 0, r.stderr);
+    assert.deepStrictEqual(ctx.dockerCalls(), [], 'no retry within 8 min');
+    assert.ok(ctx.log().some(l => l.includes('(retry in 8 min)')), ctx.log().join('\n'));
+});
+
+test('a missing build names the exact server version, not the short tag', async t => {
+    const ctx = await setup(t);
+    ctx.state.server = '12.5.0';
+
+    const r = await ctx.run();
+
+    assert.strictEqual(r.code, 0);
+    assert.deepStrictEqual(ctx.requests.filter(r => r.url.endsWith('build-info.env')).map(r => r.url),
+        ['/dl/jellyfin-tizen-v12.5.0/build-info.env', '/dl/jellyfin-tizen-v12.5/build-info.env']);
+    assert.ok(ctx.log().some(l => l.includes("No build 'jellyfin-tizen-v12.5.0'") && l.endsWith('with web-ref v12.5.0')), ctx.log().join('\n'));
+});
+
+test('keeps the newest 10 install logs, also in a path with spaces', async t => {
+    const ctx = await setup(t, { workName: 'my work' });
+    const logs = path.join(ctx.work, 'logs');
+    fs.mkdirSync(logs, { recursive: true });
+    const old = Array.from({ length: 11 }, (_, i) => `install-${TV1}-200001${String(i + 10)}-000000.log`);
+    old.forEach((name, i) => {
+        fs.writeFileSync(path.join(logs, name), 'old');
+        const time = new Date(Date.UTC(2000, 0, 1 + i));
+        fs.utimesSync(path.join(logs, name), time, time);
+    });
+
+    assert.strictEqual((await ctx.run()).code, 0);
+
+    const left = fs.readdirSync(logs).filter(f => f.startsWith('install-')).sort();
+    assert.strictEqual(left.length, 10, left.join('\n'));
+    assert.deepStrictEqual(left.slice(0, 9), old.slice(2), 'the two oldest are removed');
+    assertNoTraces(ctx);
 });
 
 test('two TVs: the image is pulled once', async t => {
@@ -325,6 +461,95 @@ test('image download failure: no installation, failure recorded', async t => {
     assertNoTraces(ctx);
 });
 
+test('a hanging installation is stopped after its time limit and its container removed', async t => {
+    const ctx = await setup(t);
+    fs.writeFileSync(path.join(ctx.fake, `run-hang-${TV1}`), '');
+
+    const begin = Date.now();
+    const r = await ctx.run({ env: { JELLYFIN_TIZEN_INSTALL_TIMEOUT: '1' } });
+
+    assert.strictEqual(r.code, 1);
+    assert.ok(Date.now() - begin < 15000, 'not waiting for the hang');
+    const calls = ctx.dockerCalls();
+    const name = calls.find(c => c.startsWith('docker run ')).match(/--name (\S+)/)[1];
+    assert.ok(calls.includes(`docker rm -f ${name}`), calls.join('\n'));
+    assert.ok(ctx.log().some(l => l.includes(`ERROR: TV ${TV1}: installation timed out`)), ctx.log().join('\n'));
+    assert.ok(fs.existsSync(path.join(ctx.work, 'state', `tv-${TV1}.failed`)), 'a failure: retried later');
+    assertNoTraces(ctx);
+});
+
+test('a hanging image download is stopped after its time limit', async t => {
+    const ctx = await setup(t);
+    fs.writeFileSync(path.join(ctx.fake, 'pull-hangs'), '');
+
+    const begin = Date.now();
+    const r = await ctx.run({ env: { JELLYFIN_TIZEN_PULL_TIMEOUT: '1' } });
+
+    assert.strictEqual(r.code, 1);
+    assert.ok(Date.now() - begin < 15000, 'not waiting for the hang');
+    assert.ok(ctx.log().some(l => l.includes("Can't download Docker image") && l.includes('timed out')), ctx.log().join('\n'));
+    assertNoTraces(ctx);
+});
+
+test('TERM during an installation: stops at once, removes the container, the files and the lock', async t => {
+    const ctx = await setup(t);
+    fs.writeFileSync(path.join(ctx.fake, `run-hang-${TV1}`), '');
+
+    const { child, result } = ctx.start();
+    await waitFor(() => ctx.dockerCalls().some(c => c.includes('/scripts/install.sh')), 'the installation');
+    const begin = Date.now();
+    child.kill('SIGTERM');
+    const r = await result;
+
+    assert.strictEqual(r.code, 130, r.stderr);
+    assert.ok(Date.now() - begin < 10000, 'the trap runs at once, not after the docker command');
+    const calls = ctx.dockerCalls();
+    const name = calls.find(c => c.startsWith('docker run ')).match(/--name (\S+)/)[1];
+    assert.strictEqual(calls.at(-1), `docker rm -f ${name}`);
+    assert.ok(!fs.existsSync(path.join(ctx.work, 'state', `tv-${TV1}.installed`)));
+    assertNoTraces(ctx);
+});
+
+test('a build that is being replaced (tarball of another build): no failure, installed on the next run', async t => {
+    const ctx = await setup(t);
+    // build-info.env of one build, the tarball already of the next one
+    ctx.state.releases['jellyfin-tizen-v12.4'] = makeRelease(ctx.dir, 'tizen1', { sha256: 'a'.repeat(64) });
+
+    const r = await ctx.run(dsm(ctx));
+
+    assert.strictEqual(r.code, 0, r.stderr);
+    assert.strictEqual(ctx.tarballRequests(), 1);
+    assert.ok(!ctx.dockerCalls().some(c => c.startsWith('docker run')), 'not installed');
+    assert.ok(!fs.existsSync(path.join(ctx.work, 'state', `tv-${TV1}.failed`)), 'no failure recorded');
+    assert.deepStrictEqual(ctx.notifications(), [], 'no notification');
+    assert.ok(ctx.log().some(l => l.includes('Build jellyfin-tizen-v12.4 is being replaced')), ctx.log().join('\n'));
+    assertNoTraces(ctx);
+
+    ctx.state.releases['jellyfin-tizen-v12.4'] = makeRelease(ctx.dir, 'tizen2');
+    assert.strictEqual((await ctx.run(dsm(ctx))).code, 0);
+    assert.strictEqual(fs.readFileSync(path.join(ctx.work, 'state', `tv-${TV1}.installed`), 'utf8').trim(), 'websha:tizen2');
+});
+
+test('a build that is being replaced (tarball missing for a moment): no failure', async t => {
+    const ctx = await setup(t);
+    delete ctx.state.releases['jellyfin-tizen-v12.4']['jellyfin-tizen.tar.gz'];
+
+    const r = await ctx.run(dsm(ctx));
+
+    assert.strictEqual(r.code, 0, r.stderr);
+    assert.ok(!fs.existsSync(path.join(ctx.work, 'state', `tv-${TV1}.failed`)));
+    assert.deepStrictEqual(ctx.notifications(), []);
+    assert.ok(ctx.log().some(l => l.includes('is being replaced')));
+});
+
+test('a build without PACKAGE_SHA256 (published before it was added) is installed', async t => {
+    const ctx = await setup(t);
+    ctx.state.releases['jellyfin-tizen-v12.4'] = makeRelease(ctx.dir, 'tizen1', { sha256: null });
+
+    assert.strictEqual((await ctx.run()).code, 0);
+    assert.ok(fs.existsSync(path.join(ctx.work, 'state', `tv-${TV1}.installed`)));
+});
+
 test('certificate passwords reach the container environment, not the command line', async t => {
     const ctx = await setup(t);
     const certs = path.join(ctx.dir, 'certs');
@@ -340,6 +565,18 @@ test('certificate passwords reach the container environment, not the command lin
     const run = ctx.dockerCalls().find(c => c.startsWith('docker run '));
     assert.ok(run.includes(`${certs}:/certs:ro`));
     assert.ok(!run.includes('s3cret') && !run.includes('d1str'), 'passwords are not in the arguments');
+});
+
+test('passwords.env: a password ending with = is kept', async t => {
+    const ctx = await setup(t);
+    const certs = path.join(ctx.dir, 'certs');
+    fs.mkdirSync(certs);
+    fs.writeFileSync(path.join(certs, 'author.p12'), 'a');
+    fs.writeFileSync(path.join(certs, 'distributor.p12'), 'd');
+    fs.writeFileSync(path.join(certs, 'passwords.env'), '# comment\nCERT_PASSWORD=Passw0rd=\nDISTRIBUTOR_PASSWORD==x==');
+
+    assert.strictEqual((await ctx.run('--certs', certs)).code, 0);
+    assert.deepStrictEqual(readLines(path.join(ctx.fake, 'run-env.log')), ['USE_CUSTOM_CERT=1 AUTHOR_PASSWORD=Passw0rd= DISTRIBUTOR_PASSWORD==x==']);
 });
 
 test('missing certificate files: fails without touching Docker', async t => {
@@ -382,6 +619,82 @@ test('a stale lock of a dead process is taken over', async t => {
 
     assert.strictEqual((await ctx.run()).code, 0);
     assert.ok(fs.existsSync(path.join(ctx.work, 'state', `tv-${TV1}.installed`)));
+    assertNoTraces(ctx);
+});
+
+// Start time of a process, as in /proc/<pid>/stat
+function procStart(pid) {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+}
+
+function writeLock(ctx, record, { minutesAgo } = {}) {
+    const lock = path.join(ctx.work, 'state', 'updater.lock');
+    fs.mkdirSync(lock, { recursive: true });
+    if (record !== null) fs.writeFileSync(path.join(lock, 'pid'), `${record}\n`);
+    if (minutesAgo) {
+        const time = new Date(Date.now() - minutesAgo * 60000);
+        fs.utimesSync(lock, time, time);
+    }
+    return lock;
+}
+
+test('a live run is never taken over, however long it runs', async t => {
+    const ctx = await setup(t);
+    const lock = writeLock(ctx, `${process.pid} ${procStart(process.pid)}`, { minutesAgo: 180 });
+
+    const r = await ctx.run();
+
+    assert.strictEqual(r.code, 0);
+    assert.deepStrictEqual(ctx.requests, []);
+    assert.strictEqual(fs.readFileSync(path.join(lock, 'pid'), 'utf8'), `${process.pid} ${procStart(process.pid)}\n`);
+});
+
+test('a reused PID (another start time) is not taken for the owner', async t => {
+    const ctx = await setup(t);
+    writeLock(ctx, `${process.pid} 1`);
+
+    assert.strictEqual((await ctx.run()).code, 0);
+    assert.ok(fs.existsSync(path.join(ctx.work, 'state', `tv-${TV1}.installed`)), 'taken over and installed');
+    assertNoTraces(ctx);
+});
+
+test('a lock without an owner record is a run that is starting, unless it is older than 2 minutes', async t => {
+    const ctx = await setup(t);
+    const lock = writeLock(ctx, null);
+
+    assert.strictEqual((await ctx.run()).code, 0);
+    assert.deepStrictEqual(ctx.requests, [], 'busy');
+    assert.ok(fs.existsSync(lock));
+
+    writeLock(ctx, null, { minutesAgo: 5 });
+    assert.strictEqual((await ctx.run()).code, 0);
+    assert.ok(fs.existsSync(path.join(ctx.work, 'state', `tv-${TV1}.installed`)), 'taken over');
+    assertNoTraces(ctx);
+});
+
+test('the lock is written with the PID and the start time, and released only if it is still ours', async t => {
+    const ctx = await setup(t);
+    const lock = path.join(ctx.work, 'state', 'updater.lock');
+    // During the installation: the record of this run, then another run takes the lock over
+    fs.writeFileSync(path.join(ctx.fake, 'on-run'),
+        `cp "${lock}/pid" "${ctx.fake}/lock-record"; ls -a "${lock}" > "${ctx.fake}/lock-files"; echo "1 1" > "${lock}/pid"`);
+
+    assert.strictEqual((await ctx.run()).code, 0);
+
+    const [pid, startTime] = fs.readFileSync(path.join(ctx.fake, 'lock-record'), 'utf8').trim().split(' ');
+    assert.match(pid, /^\d+$/);
+    assert.match(startTime, /^\d+$/);
+    assert.deepStrictEqual(readLines(path.join(ctx.fake, 'lock-files')), ['.', '..', 'pid'], 'no temporary file left');
+    assert.strictEqual(fs.readFileSync(path.join(lock, 'pid'), 'utf8'), '1 1\n', 'the lock of the other run is kept');
+});
+
+test('temporary directories of killed runs are removed', async t => {
+    const ctx = await setup(t);
+    fs.mkdirSync(path.join(ctx.work, '.tmp.AbC123', 'package'), { recursive: true });
+    writeLock(ctx, '999999');
+
+    assert.strictEqual((await ctx.run()).code, 0);
     assertNoTraces(ctx);
 });
 
@@ -496,7 +809,7 @@ test('a failed update notifies once per build, not on every retry', async t => {
 
     assert.strictEqual((await ctx.run(dsm(ctx))).code, 1);
     assert.strictEqual(ctx.notifications().length, 1);
-    assert.match(ctx.notifications()[0], /Update of TV 127\.0\.0\.1 to 12\.4\.0 failed, see .*install-127\.0\.0\.1-/);
+    assert.match(ctx.notifications()[0], /Update of TV 127\.0\.0\.1 to 12\.4\.0 failed \(installation failed\), see .*install-127\.0\.0\.1-/);
     assert.match(ctx.logEntries()[0], /^sys err 0x11100000 /);
 
     assert.strictEqual((await ctx.run(dsm(ctx), '--install-retry', '0')).code, 1, 'retried and failed again');
@@ -505,6 +818,30 @@ test('a failed update notifies once per build, not on every retry', async t => {
     ctx.state.releases['jellyfin-tizen-v12.4'] = makeRelease(ctx.dir, 'tizen2');
     assert.strictEqual((await ctx.run(dsm(ctx))).code, 1);
     assert.strictEqual(ctx.notifications().length, 2, 'a new build failing notifies again');
+});
+
+test('a failed --reinstall: the TV is not up to date any more, and it notifies every time', async t => {
+    const ctx = await setup(t);
+    assert.strictEqual((await ctx.run()).code, 0);
+    fs.writeFileSync(path.join(ctx.fake, `run-rc-${TV1}`), '1');
+
+    // The app is uninstalled first, then the installation fails: the TV has no app
+    assert.strictEqual((await ctx.run(dsm(ctx), '--reinstall')).code, 1);
+    assert.ok(!fs.existsSync(path.join(ctx.work, 'state', `tv-${TV1}.installed`)), 'not marked as up to date');
+    assert.strictEqual(ctx.notifications().length, 1);
+
+    // A manual reinstall is usually run after a failure of this build: it notifies anyway
+    assert.strictEqual((await ctx.run(dsm(ctx), '--reinstall')).code, 1);
+    assert.strictEqual(ctx.notifications().length, 2);
+
+    // The regular runs install the build again (after the retry delay), not "up to date"
+    fs.rmSync(path.join(ctx.fake, `run-rc-${TV1}`));
+    assert.strictEqual((await ctx.run(dsm(ctx))).code, 0);
+    assert.ok(!ctx.log().at(-1).includes('up to date'), 'waits for the retry');
+    ctx.reset();
+    assert.strictEqual((await ctx.run(dsm(ctx), '--install-retry', '0')).code, 0);
+    assert.ok(ctx.dockerCalls().some(c => c.includes('/scripts/install.sh') && c.includes(' -e REINSTALL=0 ')));
+    assert.ok(fs.existsSync(path.join(ctx.work, 'state', `tv-${TV1}.installed`)));
 });
 
 test('--no-notify sends nothing', async t => {
@@ -537,8 +874,25 @@ test('in the Docker image, notifications run on the NAS through Docker', async t
     const lines = fs.readFileSync(path.join(ctx.fake, 'host-notify.log'), 'utf8').split(/^(?=LEVEL=)/m).filter(Boolean);
     assert.strictEqual(lines.length, 1);
     assert.match(lines[0], /^LEVEL=info TITLE=Jellyfin Tizen MESSAGE=Jellyfin 12\.4\.0 installed on TV 127\.0\.0\.1 /);
-    assert.match(lines[0], /ARGS=run --rm --privileged --pid=host --network=none -e LEVEL -e TITLE -e MESSAGE sha256:self nsenter -t 1 -m -u -i -n -p -- \/bin\/sh -c /);
+    // Not through the image's entrypoint (the update loop): nsenter is the entrypoint
+    assert.match(lines[0], /ARGS=run --rm --privileged --pid=host --network=none -e LEVEL -e TITLE -e MESSAGE --entrypoint nsenter sha256:self -t 1 -m -u -i -n -p -- \/bin\/sh -c /);
     assert.doesNotMatch(lines[0].split('ARGS=')[1], /installed on TV/, 'the message is passed in the environment, not as an argument');
+
+    // The script ran "on the NAS" (the fake docker runs it like nsenter would) and reached the DSM tools
+    const message = 'Jellyfin 12.4.0 installed on TV 127.0.0.1 (jellyfin-tizen-v12.4, tizen1)';
+    assert.deepStrictEqual(ctx.notifications(), [`@administrators Jellyfin Tizen ${message}`]);
+    assert.deepStrictEqual(ctx.logEntries(), [`sys info 0x11100000 Jellyfin Tizen: ${message}`]);
+    assert.ok(!ctx.log().some(l => l.includes("Can't send a DSM notification")), ctx.log().join('\n'));
+});
+
+test('in the Docker image, a failing notification container is reported in the log', async t => {
+    const ctx = await setup(t);
+    // Another image: its entrypoint gets the arguments and fails, like the updater image without --entrypoint
+    const r = await ctx.run({ env: { JELLYFIN_TIZEN_SELF_IMAGE: 'sha256:other' } });
+
+    assert.strictEqual(r.code, 0, r.stderr);
+    assert.deepStrictEqual(ctx.notifications(), []);
+    assert.ok(ctx.log().some(l => l.includes("WARNING: Can't send a DSM notification through Docker")), ctx.log().join('\n'));
 });
 
 test('the container scripts can come from another directory (Docker image)', async t => {
@@ -548,4 +902,152 @@ test('the container scripts can come from another directory (Docker image)', asy
 
     assert.strictEqual(r.code, 0, r.stderr);
     assert.ok(ctx.dockerCalls().some(c => c.startsWith('docker run ') && c.includes(` -v ${scripts}:/scripts:ro `)));
+});
+
+// Stable releases (--channel release)
+
+function stableRelease(dir, tizenId, { tag = 'v12.4.150', webVersion = '12.4.0' } = {}) {
+    const release = makeRelease(dir, tizenId);
+    release['build-info.env'] = release['build-info.env'].replace('WEB_VERSION=12.4.0', `WEB_VERSION=${webVersion}`) + `RELEASE_TAG=${tag}\n`;
+    return release;
+}
+
+test('--channel release installs the latest stable release, not the newer build', async t => {
+    const ctx = await setup(t);
+    const stable = stableRelease(ctx.dir, 'tizen-stable');
+    ctx.state.latest = { 'build-info.env': stable['build-info.env'] };
+    ctx.state.releases['v12.4.150'] = stable;
+
+    const r = await ctx.run('--channel', 'release');
+    assert.strictEqual(r.code, 0, r.stderr);
+    assert.strictEqual(fs.readFileSync(path.join(ctx.work, 'state', `tv-${TV1}.installed`), 'utf8').trim(), 'websha:tizen-stable');
+    assert.ok(ctx.requests.some(q => q.url === '/dl/v12.4.150/jellyfin-tizen.tar.gz'), 'the tarball of the release tag');
+    assert.ok(!ctx.requests.some(q => q.url.startsWith('/dl/jellyfin-tizen-v12.4/')), 'the builds are not looked at');
+});
+
+test('--channel release waits for a release of the server version; no release at all is reported', async t => {
+    const ctx = await setup(t);
+    ctx.state.server = '12.5.0';
+    ctx.state.latest = { 'build-info.env': stableRelease(ctx.dir, 'tizen-stable')['build-info.env'] };
+
+    let r = await ctx.run('--channel', 'release');
+    assert.strictEqual(r.code, 0, r.stderr);
+    assert.ok(!fs.existsSync(path.join(ctx.work, 'state', `tv-${TV1}.installed`)));
+    assert.ok(ctx.log().some(l => l.includes('The latest release v12.4.150 is for Jellyfin 12.4.0, the server has 12.5.0')), ctx.log().join('\n'));
+
+    ctx.state.latest = undefined;
+    r = await ctx.run('--channel', 'release');
+    assert.strictEqual(r.code, 0, r.stderr);
+    assert.ok(ctx.log().some(l => l.includes('No stable release in JampireX/jellyfin-tizen')));
+
+    r = await ctx.run('--channel', 'nightly');
+    assert.notStrictEqual(r.code, 0);
+    assert.match(r.stderr, /Invalid --channel/);
+});
+
+// Wake-on-LAN (--wake)
+
+const MAC = 'aa:bb:cc:dd:ee:01';
+
+// A TV paired with the updater (its token) whose MAC address the NAS knows (ARP table)
+async function pairedTv(ctx) {
+    fs.writeFileSync(path.join(ctx.fake, 'tv-token'), '12345678');
+    fs.writeFileSync(path.join(ctx.fake, 'allow-pair'), '');
+    fs.writeFileSync(path.join(ctx.fake, 'arp'),
+        'IP address       HW type     Flags       HW address            Mask     Device\n'
+        + `${TV1}        0x1         0x2         ${MAC.toUpperCase()}     *        eth0\n`);
+    ctx.state.tvs[TV1].mac = MAC;
+    const r = await ctx.run('--pair-tv');
+    assert.strictEqual(r.code, 0, r.stderr);
+    assert.match(r.stdout, new RegExp(`TV ${TV1} paired: .*\\(MAC ${MAC}\\)`));
+    assert.strictEqual(fs.readFileSync(path.join(ctx.work, 'state', `tv-${TV1}.token`), 'utf8').trim(), '12345678');
+    assert.strictEqual(fs.statSync(path.join(ctx.work, 'state', `tv-${TV1}.token`)).mode & 0o777, 0o600);
+    assert.strictEqual(fs.readFileSync(path.join(ctx.work, 'state', `tv-${TV1}.mac`), 'utf8').trim(), MAC);
+}
+
+test('--pair-tv: a TV that refuses (or is off) is reported, nothing is saved', async t => {
+    const ctx = await setup(t);
+    const r = await ctx.run('--pair-tv');
+    assert.notStrictEqual(r.code, 0);
+    assert.match(r.stdout + r.stderr, /refused the updater: allow it on the TV/);
+    assert.ok(!fs.existsSync(path.join(ctx.work, 'state', `tv-${TV1}.token`)));
+});
+
+test('--wake: a TV that is off gets the update within the hours, then it is turned off again', async t => {
+    const ctx = await setup(t);
+    await pairedTv(ctx);
+    ctx.state.tvs[TV1].off = true;
+
+    const r = await ctx.run('--wake', '0-24');
+    assert.strictEqual(r.code, 0, r.stderr);
+
+    // The magic packet: 6 x FF, 16 x the MAC address, as a broadcast
+    const packet = readLines(path.join(ctx.fake, 'wol.log'))[0];
+    assert.strictEqual(packet, 'ff'.repeat(6) + MAC.replace(/:/g, '').repeat(16));
+    assert.ok(readLines(path.join(ctx.fake, 'socat.log')).some(l => l.includes('UDP-DATAGRAM:255.255.255.255:9,broadcast')));
+
+    assert.strictEqual(fs.readFileSync(path.join(ctx.work, 'state', `tv-${TV1}.installed`), 'utf8').trim(), 'websha:tizen1');
+    assert.strictEqual(ctx.state.tvs[TV1].wakes, 1);
+    assert.strictEqual(ctx.state.tvs[TV1].powerOffs, 1, 'turned off again');
+    assert.ok(ctx.state.tvs[TV1].off);
+    const log = ctx.log();
+    assert.ok(log.some(l => l.includes(`TV ${TV1}: off, waking it up for the update`)), log.join('\n'));
+    assert.ok(log.some(l => l.includes(`TV ${TV1}: turned off again after the update`)));
+    assertNoTraces(ctx);
+});
+
+test('--wake: also a TV that opened Jellyfin by itself; turned off even if the installation fails', async t => {
+    const ctx = await setup(t);
+    await pairedTv(ctx);
+    Object.assign(ctx.state.tvs[TV1], { off: true, visible: true });
+    fs.writeFileSync(path.join(ctx.fake, `run-rc-${TV1}`), '1');
+
+    const r = await ctx.run('--wake', '0-24');
+    assert.strictEqual(r.code, 1);
+    assert.ok(ctx.dockerCalls().some(c => c.startsWith('docker run ')), 'installed though Jellyfin is on the screen');
+    assert.strictEqual(ctx.state.tvs[TV1].powerOffs, 1, 'turned off after the failure');
+});
+
+test('--wake: not outside the hours, not without pairing or MAC, once per build and night', async t => {
+    const ctx = await setup(t);
+    ctx.state.tvs[TV1].off = true;
+    const hour = new Date().getHours();
+
+    // Not paired
+    let r = await ctx.run('--wake', '0-24');
+    assert.strictEqual(r.code, 0, r.stderr);
+    assert.ok(ctx.log().some(l => l.includes("can't be woken: its MAC address is unknown")), ctx.log().join('\n'));
+    r = await ctx.run('--wake', '0-24', '--tv-mac', `${TV1}=${MAC}`);
+    assert.ok(ctx.log().some(l => l.includes("can't be woken: the updater can't turn it off again: run 'updater --pair-tv'")));
+
+    await pairedTv(ctx);
+    ctx.state.tvs[TV1].off = true;
+    r = await ctx.run('--wake', `${(hour + 1) % 24}-${(hour + 2) % 24}`);
+    assert.ok(ctx.log().some(l => l.includes('(Wake-on-LAN at ')), ctx.log().join('\n'));
+    assert.ok(!fs.existsSync(path.join(ctx.fake, 'wol.log')), 'not woken outside the hours');
+
+    // It doesn't come up: reported, tried once this night
+    fs.writeFileSync(path.join(ctx.fake, 'no-wake'), '');
+    r = await ctx.run('--wake', '0-24');
+    assert.strictEqual(r.code, 0, r.stderr);
+    assert.ok(ctx.log().some(l => l.includes("didn't come up after Wake-on-LAN")));
+    const packets = readLines(path.join(ctx.fake, 'wol.log')).length;
+    r = await ctx.run('--wake', '0-24');
+    assert.strictEqual(readLines(path.join(ctx.fake, 'wol.log')).length, packets, 'not again for this build tonight');
+    assert.ok(ctx.log().some(l => l.includes('(already woken for it tonight)')));
+
+    r = await ctx.run('--wake', '25-3');
+    assert.match(r.stderr, /Invalid --wake/);
+});
+
+test('--wake-test: turns the TV off, wakes it, turns it off again', async t => {
+    const ctx = await setup(t);
+    await pairedTv(ctx);
+
+    const r = await ctx.run('--wake-test');
+    assert.strictEqual(r.code, 0, r.stderr);
+    assert.match(r.stdout, /woken up, ready for installations/);
+    assert.strictEqual(ctx.state.tvs[TV1].powerOffs, 2);
+    assert.strictEqual(ctx.state.tvs[TV1].wakes, 1);
+    assert.ok(ctx.state.tvs[TV1].off);
 });

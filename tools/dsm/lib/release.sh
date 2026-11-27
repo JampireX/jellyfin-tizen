@@ -50,13 +50,64 @@ find_release() {
     return 1
 }
 
-# Download and unpack the app files of RELEASE to `dir` (created)
-download_package() {
-    local dir="$1" archive="$1.tar.gz"
+# The latest stable release `v<app version>` of the Release workflow (`releases/latest`: no API, no rate limit).
+# Sets RELEASE to its tag (RELEASE_TAG of its build-info.env) and downloads its build-info.env to `dest`.
+find_stable_release() {
+    local dest="$1" tag
 
-    mkdir -p "$dir" \
-        && curl -fsSL --max-time 600 -o "$archive" "$RELEASES_URL/$RELEASE/jellyfin-tizen.tar.gz" 2>/dev/null \
-        && tar -xzf "$archive" -C "$dir" \
+    RELEASE=""
+    curl -fsSL --max-time 15 -o "$dest" "$LATEST_URL/build-info.env" 2>/dev/null && [ -n "$(build_id "$dest")" ] || return 1
+
+    tag="$(env_value RELEASE_TAG "$dest")"
+    [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    RELEASE="$tag"
+}
+
+# major.minor of a version: 12.4.0 -> 12.4
+series_of() {
+    local major minor
+    IFS=. read -r major minor _ <<< "${1#v}"
+    echo "$major.$minor"
+}
+
+# SHA-256 of a file (empty if there is no tool for it)
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d' ' -f1
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$1" | sed 's/.*= *//'
+    fi
+}
+
+# Download and unpack the app files of RELEASE to `dir` (created), checked against PACKAGE_SHA256 of the
+# build-info.env `info` (builds published before it was added have none).
+# Returns 2 if the release is being replaced by a new build: the Build workflow uploads the new tarball, then the new
+# build-info.env, so between the two downloads the tarball may be missing (404) or of the next build.
+download_package() {
+    local dir="$1" info="$2" archive="$1.tar.gz" code rc=0 expected actual
+
+    mkdir -p "$dir" || return 1
+
+    # With run_limited (not in a $(...) subshell) a stop doesn't wait for the download
+    run_limited 660 curl -fsSL --max-time 600 -o "$archive" -w '%{http_code}' \
+        "$RELEASES_URL/$RELEASE/jellyfin-tizen.tar.gz" > "$archive.code" 2>/dev/null || rc=$?
+    code="$(cat "$archive.code" 2>/dev/null)"
+    rm -f "$archive.code"
+
+    if [ "$rc" != 0 ]; then
+        [ "$code" != 404 ] || return 2
+        return 1
+    fi
+
+    expected="$(env_value PACKAGE_SHA256 "$info")"
+
+    if [ -n "$expected" ]; then
+        actual="$(sha256_of "$archive")"
+        # Can't check without sha256sum or openssl: the unpacked files are still checked below
+        [ -z "$actual" ] || [ "$actual" = "$expected" ] || return 2
+    fi
+
+    tar -xzf "$archive" -C "$dir" \
         && rm -f "$archive" \
         && [ -f "$dir/config.xml" ] && [ -f "$dir/www/index.html" ]
 }

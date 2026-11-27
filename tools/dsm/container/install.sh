@@ -77,6 +77,12 @@ SIGN=()
 if [ "${USE_CUSTOM_CERT:-0}" = 1 ]; then
     command -v openssl >/dev/null || die "openssl not found in the Tizen SDK image"
 
+    # The updater found the files, but Docker of the NAS mounts its own path: in Docker mode a CERTS_DIR outside
+    # WORK_DIR (mounted at the same path) is an empty directory here
+    for file in author.p12 distributor.p12; do
+        [ -f "$CERTS_DIR/$file" ] || die "$file not found in $CERTS_DIR: is CERTS_DIR under WORK_DIR in Docker mode?"
+    done
+
     check_keystore "$CERTS_DIR/author.p12" "${AUTHOR_PASSWORD:-}"
     check_keystore "$CERTS_DIR/distributor.p12" "${DISTRIBUTOR_PASSWORD:-}"
 
@@ -108,11 +114,13 @@ cp -a "$PACKAGE_DIR/." "$WORK/"
 mkdir -p "$OUT_DIR"
 rm -f "$OUT_DIR"/*.wgt
 
-tizen package -t wgt "${SIGN[@]}" -o "$OUT_DIR" -- "$WORK" </dev/null || true
+rc=0
+run_limited "$TIZEN_TIMEOUT" tizen package -t wgt "${SIGN[@]}" -o "$OUT_DIR" -- "$WORK" </dev/null || rc=$?
 rm -rf "$WORK"
 
 shopt -s nullglob
 WGTS=("$OUT_DIR"/*.wgt)
+[ "$rc" != 124 ] || die "Packaging timed out after $((TIZEN_TIMEOUT / 60)) min"
 [ ${#WGTS[@]} -gt 0 ] || die "Packaging failed (wrong certificate password?)"
 WGT="${WGTS[0]}"
 echo "Package: $(basename "$WGT")"
@@ -127,7 +135,7 @@ echo "Connected: $SERIAL (${NAME:-unknown})"
 # Install permit of the Samsung certificate ("Permit to install applications" in Tizen Studio). Newer TVs don't
 # need it and may not allow writing it, so it's best effort.
 if [ -f "$CERTS_DIR/device-profile.xml" ]; then
-    if sdb -s "$SERIAL" push "$CERTS_DIR/device-profile.xml" /home/developer/device-profile.xml >/dev/null 2>&1; then
+    if run_limited "$SDB_TIMEOUT" sdb -s "$SERIAL" push "$CERTS_DIR/device-profile.xml" /home/developer/device-profile.xml >/dev/null 2>&1; then
         echo "Pushed device-profile.xml (install permit)"
     else
         echo "device-profile.xml not pushed (not needed on newer TVs)"
@@ -139,7 +147,7 @@ fi
 if [ "${REINSTALL:-0}" = 1 ]; then
     # TVs take the application id here, not the package id
     echo "Uninstalling $APP_ID"
-    UNINSTALL="$(tizen uninstall -p "$APP_ID" -t "$NAME" 2>&1 </dev/null)" || true
+    UNINSTALL="$(run_limited "$TIZEN_TIMEOUT" tizen uninstall -p "$APP_ID" -t "$NAME" 2>&1 </dev/null)" || true
     if grep -qi 'uninstall completed' <<< "$UNINSTALL"; then
         echo "Uninstalled $APP_ID"
     else
@@ -148,10 +156,13 @@ if [ "${REINSTALL:-0}" = 1 ]; then
 fi
 
 # Tizen CLI may exit with 0 on failure: check the output
-OUTPUT="$(cd "$OUT_DIR" && tizen install -n "$(basename "$WGT")" -t "$NAME" 2>&1 </dev/null)" || true
+rc=0
+OUTPUT="$(cd "$OUT_DIR" && run_limited "$TIZEN_TIMEOUT" tizen install -n "$(basename "$WGT")" -t "$NAME" 2>&1 </dev/null)" || rc=$?
 echo "$OUTPUT"
 
 disconnect_tv
+
+[ "$rc" != 124 ] || die "Installation timed out after $((TIZEN_TIMEOUT / 60)) min (the TV stopped answering?)"
 
 if grep -qiE 'install failed|failed to install' <<< "$OUTPUT"; then
     if grep -qi 'author certificate not match' <<< "$OUTPUT"; then

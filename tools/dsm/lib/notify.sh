@@ -29,11 +29,13 @@ notify() {
     fi
 }
 
-# Run the DSM notification tools on the NAS from the Docker image
+# Run the DSM notification tools on the NAS from the Docker image. `--entrypoint nsenter`: without it the arguments
+# go to the image's entrypoint (the update loop, which wants TV_IP). The time limit: Docker may hang.
+# shellcheck disable=SC2016 # the script is expanded by sh on the NAS, with the message in its environment
 notify_host() {
-    LEVEL="$1" TITLE="$NOTIFY_TITLE" MESSAGE="$2" docker run --rm --privileged --pid=host --network=none \
-        -e LEVEL -e TITLE -e MESSAGE "$JELLYFIN_TIZEN_SELF_IMAGE" \
-        nsenter -t 1 -m -u -i -n -p -- /bin/sh -c '
+    LEVEL="$1" TITLE="$NOTIFY_TITLE" MESSAGE="$2" run_limited 60 docker run --rm --privileged --pid=host --network=none \
+        -e LEVEL -e TITLE -e MESSAGE --entrypoint nsenter "$JELLYFIN_TIZEN_SELF_IMAGE" \
+        -t 1 -m -u -i -n -p -- /bin/sh -c '
             [ ! -x /usr/syno/bin/synodsmnotify ] || /usr/syno/bin/synodsmnotify @administrators "$TITLE" "$MESSAGE"
             [ ! -x /usr/syno/bin/synologset1 ] || /usr/syno/bin/synologset1 sys "$LEVEL" 0x11100000 "$TITLE: $MESSAGE"
         ' >/dev/null 2>&1 || log "WARNING: Can't send a DSM notification through Docker"

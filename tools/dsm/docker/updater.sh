@@ -15,6 +15,10 @@
 #   INSTALL_WHEN_VISIBLE   1: install even if Jellyfin is on the TV screen
 #   REMOVE_IMAGE           1: remove the Tizen SDK image after use
 #   NOTIFY                 0: no DSM notifications
+#   UPDATE_CHANNEL         build (default): every build; release: only stable releases
+#   WAKE_HOURS             e.g. 3-5: wake TVs that are off for an update within these hours (Wake-on-LAN), then turn
+#                          them off again (run `updater --pair-tv` once)
+#   TV_MAC                 MAC addresses for Wake-on-LAN, `IP=MAC` separated by spaces or commas (default: learnt)
 
 set -uo pipefail
 
@@ -47,10 +51,17 @@ done
 [ "${INSTALL_WHEN_VISIBLE:-0}" != 1 ] || args+=(--install-when-visible)
 [ "${REMOVE_IMAGE:-0}" != 1 ] || args+=(--remove-image)
 [ "${NOTIFY:-1}" != 0 ] || args+=(--no-notify)
+[ -z "${UPDATE_CHANNEL:-}" ] || args+=(--channel "$UPDATE_CHANNEL")
+[ -z "${WAKE_HOURS:-}" ] || args+=(--wake "$WAKE_HOURS")
+
+macs="${TV_MAC:-}"
+for mac in ${macs//,/ }; do # word splitting on purpose
+    args+=(--tv-mac "$mac")
+done
 
 if [ -f "$CERTS_DIR/author.p12" ]; then
     args+=(--certs "$CERTS_DIR")
-elif [ "$*" != --duid ]; then
+elif [[ ! " $* " =~ \ --(duid|pair-tv|wake-test)\  ]]; then
     echo "WARNING: No certificate in $CERTS_DIR: using the sample Tizen certificate, which Tizen 8+ TVs refuse" >&2
 fi
 

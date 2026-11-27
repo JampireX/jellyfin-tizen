@@ -5,6 +5,13 @@ TIZEN_IMAGE="${JELLYFIN_TIZEN_IMAGE:-vitalets/tizen-webos-sdk:3.0}"
 DOCKER_USED=0
 CONTAINER=""
 
+# Time limits, seconds: generous, they are only there so that a hang doesn't stop all updates (overrides are for
+# tests only). The image is ~2 GB; an installation signs the app and installs it over the network.
+PULL_TIMEOUT="${JELLYFIN_TIZEN_PULL_TIMEOUT:-3600}"
+INSTALL_TIMEOUT="${JELLYFIN_TIZEN_INSTALL_TIMEOUT:-900}"
+DUID_TIMEOUT="${JELLYFIN_TIZEN_DUID_TIMEOUT:-120}"
+DOCKER_TIMEOUT=120 # docker info, image inspect, rm, rmi
+
 # Make sure Docker works and the image is present (pulls it). Returns 1 and sets DOCKER_ERROR on error.
 docker_prepare() {
     DOCKER_ERROR=""
@@ -19,35 +26,44 @@ docker_prepare() {
         return 1
     fi
 
-    if ! docker info >/dev/null 2>&1; then
+    if ! run_limited "$DOCKER_TIMEOUT" docker info >/dev/null 2>&1; then
         DOCKER_ERROR="Docker is not running: start Container Manager"
         return 1
     fi
 
     DOCKER_USED=1
 
-    if ! docker image inspect "$TIZEN_IMAGE" >/dev/null 2>&1; then
+    if ! run_limited "$DOCKER_TIMEOUT" docker image inspect "$TIZEN_IMAGE" >/dev/null 2>&1; then
         log "Downloading Docker image $TIZEN_IMAGE"
 
-        if ! docker pull -q "$TIZEN_IMAGE" >/dev/null 2>&1; then
+        local rc=0
+        run_limited "$PULL_TIMEOUT" docker pull -q "$TIZEN_IMAGE" >/dev/null 2>&1 || rc=$?
+
+        if [ "$rc" = 124 ]; then
+            DOCKER_ERROR="Can't download Docker image $TIZEN_IMAGE: timed out after $((PULL_TIMEOUT / 60)) min"
+            return 1
+        elif [ "$rc" != 0 ]; then
             DOCKER_ERROR="Can't download Docker image $TIZEN_IMAGE"
             return 1
         fi
     fi
 }
 
-# Run container/<script> for TV `ip` with extra docker arguments. Output goes to stdout/stderr.
+# Run container/<script> for TV `ip` within `limit` seconds, with extra docker arguments. Output goes to
+# stdout/stderr. Returns 124 if the time is up.
 docker_run_script() {
-    local script="$1" ip="$2"
-    shift 2
+    local script="$1" ip="$2" limit="$3" rc=0
+    shift 3
 
     CONTAINER="jellyfin-tizen-${script%.sh}-$$-${ip//./-}"
 
-    docker run --name "$CONTAINER" --rm --network host -v "$CONTAINER_DIR:/scripts:ro" -e TV_IP="$ip" "$@" \
-        --entrypoint bash "$TIZEN_IMAGE" "/scripts/$script"
-    local rc=$?
+    run_limited "$limit" docker run --name "$CONTAINER" --rm --network host -v "$CONTAINER_DIR:/scripts:ro" \
+        -e TV_IP="$ip" "$@" --entrypoint bash "$TIZEN_IMAGE" "/scripts/$script" || rc=$?
 
-    docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+    [ "$rc" != 124 ] || echo "ERROR: $script for TV $ip timed out after $((limit / 60)) min" >&2
+
+    # A stopped `docker run` (timeout) leaves the container running
+    run_limited "$DOCKER_TIMEOUT" docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
     CONTAINER=""
     return "$rc"
 }
@@ -61,21 +77,21 @@ docker_install() {
     [ "${USE_CUSTOM_CERT:-0}" != 1 ] || args+=(-v "$CERTS_DIR:/certs:ro")
 
     mkdir -p "$out_dir"
-    docker_run_script install.sh "$ip" "${args[@]}"
+    docker_run_script install.sh "$ip" "$INSTALL_TIMEOUT" "${args[@]}"
 }
 
 # Print the DUID of TV `ip` (see container/duid.sh)
 docker_duid() {
-    docker_run_script duid.sh "$1"
+    docker_run_script duid.sh "$1" "$DUID_TIMEOUT"
 }
 
 # Remove a leftover container, and the image if REMOVE_IMAGE=1. Safe to call anytime.
 docker_cleanup() {
     [ "$DOCKER_USED" = 1 ] || return 0
 
-    [ -z "$CONTAINER" ] || docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+    [ -z "$CONTAINER" ] || run_limited "$DOCKER_TIMEOUT" docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
 
-    if [ "${REMOVE_IMAGE:-0}" = 1 ] && docker image inspect "$TIZEN_IMAGE" >/dev/null 2>&1; then
-        docker rmi "$TIZEN_IMAGE" >/dev/null 2>&1 || log "WARNING: Can't remove Docker image $TIZEN_IMAGE"
+    if [ "${REMOVE_IMAGE:-0}" = 1 ] && run_limited "$DOCKER_TIMEOUT" docker image inspect "$TIZEN_IMAGE" >/dev/null 2>&1; then
+        run_limited "$DOCKER_TIMEOUT" docker rmi "$TIZEN_IMAGE" >/dev/null 2>&1 || log "WARNING: Can't remove Docker image $TIZEN_IMAGE"
     fi
 }

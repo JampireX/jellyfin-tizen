@@ -17,12 +17,16 @@ load_certs() {
         return 1
     fi
 
-    local key value author="${AUTHOR_PASSWORD:-}" distributor="${DISTRIBUTOR_PASSWORD:-}" common="${CERT_PASSWORD:-}"
+    local line key value author="${AUTHOR_PASSWORD:-}" distributor="${DISTRIBUTOR_PASSWORD:-}" common="${CERT_PASSWORD:-}"
 
     if [ -f "$CERTS_DIR/passwords.env" ]; then
-        # Parse KEY=VALUE lines instead of sourcing the file; the environment takes precedence
-        while IFS='=' read -r key value || [ -n "$key" ]; do
-            value="${value%$'\r'}"
+        # Parse KEY=VALUE lines instead of sourcing the file; the environment takes precedence.
+        # Not `IFS='=' read key value`: it drops a trailing `=` of the value (`Passw0rd=` -> `Passw0rd`).
+        while IFS= read -r line || [ -n "$line" ]; do
+            line="${line%$'\r'}"
+            [[ "$line" == *=* ]] || continue
+            key="${line%%=*}"
+            value="${line#*=}"
             case "$key" in
                 AUTHOR_PASSWORD) author="${author:-$value}" ;;
                 DISTRIBUTOR_PASSWORD) distributor="${distributor:-$value}" ;;

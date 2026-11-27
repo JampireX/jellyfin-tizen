@@ -4,6 +4,8 @@ services:
     image: ghcr.io/jampirex/jellyfin-tizen-updater:latest
     container_name: jellyfin-tizen-updater
     restart: unless-stopped
+    # On stop the updater removes the SDK container and its files: give it time (Docker waits 10 s by default)
+    stop_grace_period: 2m
     # The TV accepts connections only from its Host PC IP: the NAS
     network_mode: host
     environment:
@@ -18,6 +20,10 @@ services:
       # INSTALL_WHEN_VISIBLE: "1"   # install even if Jellyfin is on the TV screen
       # REMOVE_IMAGE: "1"           # remove the Tizen SDK image (~2 GB) after use
       # NOTIFY: "0"                 # no DSM notifications
+      # UPDATE_CHANNEL: "release"   # only stable releases, not every build
+      # WAKE_HOURS: "3-5"           # wake a TV that is off for an update at 03:00-04:59, then turn it off
+      #                             # (once: docker exec -it jellyfin-tizen-updater updater --pair-tv)
+      # TV_MAC: "192.168.2.150=aa:bb:cc:dd:ee:ff"   # MAC for Wake-on-LAN (default: learnt while the TV is on)
     volumes:
       # Pull the Tizen SDK image and run the SDK container on the NAS
       - /var/run/docker.sock:/var/run/docker.sock

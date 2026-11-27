@@ -5,9 +5,10 @@
 
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
-# coreutils/findutils/grep/sed/tar: GNU tools the scripts are tested with; util-linux-misc: nsenter (DSM notifications)
-RUN apk add --no-cache bash ca-certificates coreutils curl docker-cli findutils gawk grep iproute2 sed tar \
-        tzdata util-linux-misc
+# coreutils/findutils/grep/sed/tar: GNU tools the scripts are tested with; util-linux-misc: nsenter (DSM notifications);
+# socat, websocat: Wake-on-LAN and the remote control API of the TV (night updates)
+RUN apk add --no-cache bash ca-certificates coreutils curl docker-cli findutils gawk grep iproute2 sed socat tar \
+        tzdata util-linux-misc websocat
 
 COPY . /app
 
