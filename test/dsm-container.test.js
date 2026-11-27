@@ -45,9 +45,11 @@ case "$1" in
         touch "$src/author-signature.xml"
         echo wgt > "$out/Jellyfin.wgt" ;;
     install) cat "${dir}/install-output" ;;
+    uninstall) [ ! -f "${dir}/installed" ] && echo "The package is not exist." || printf 'app_id[%s] uninstall completed\\n' "$3" ;;
 esac`);
     fakeBin(bin, 'sdb', `
 echo "sdb $*" >> "${calls}"
+[ "$1" != -s ] || [ "$3" != push ] || [ ! -f "${dir}/push-fails" ] || { echo "error: failed to close: Permission denied" >&2; exit 1; }
 [ "$1" != devices ] || cat "${dir}/devices"`);
 
     const env = {
@@ -168,23 +170,46 @@ test('a failed packaging shows the CLI log without the passwords', async t => {
     assert.ok(!readLines(s.calls).some(c => c.startsWith('tizen install')), 'no install attempt');
 });
 
-test('pushes device-profile.xml (install permit)', async t => {
-    const s = setup(t, { certs: true, deviceProfile: true });
-    const r = await run('bash', [SCRIPT], { env: { ...s.env, AUTHOR_PASSWORD: 'x' } });
+test('pushes device-profile.xml (install permit) as a file, best effort', async t => {
+    let s = setup(t, { certs: true, deviceProfile: true });
+    let r = await run('bash', [SCRIPT], { env: { ...s.env, AUTHOR_PASSWORD: 'x' } });
 
     assert.strictEqual(r.code, 0, r.stderr);
-    assert.ok(readLines(s.calls).includes(`sdb -s 192.168.1.50:26101 push ${s.env.CERTS_DIR}/device-profile.xml /home/developer`));
+    assert.ok(readLines(s.calls).includes(`sdb -s 192.168.1.50:26101 push ${s.env.CERTS_DIR}/device-profile.xml /home/developer/device-profile.xml`));
+    assert.match(r.stdout, /Pushed device-profile\.xml/);
+
+    // A TV that doesn't allow writing it: the installation goes on
+    s = setup(t, { certs: true, deviceProfile: true });
+    fs.writeFileSync(path.join(s.dir, 'push-fails'), '');
+    r = await run('bash', [SCRIPT], { env: { ...s.env, AUTHOR_PASSWORD: 'x' } });
+
+    assert.strictEqual(r.code, 0, r.stderr);
+    assert.match(r.stdout, /device-profile\.xml not pushed \(not needed on newer TVs\)/);
+    assert.doesNotMatch(r.stdout + r.stderr, /Permission denied/);
+    assert.ok(readLines(s.calls).includes('tizen install -n Jellyfin.wgt -t UE65TEST'));
 });
 
-test('reinstall: uninstalls the package first', async t => {
+test('reinstall: uninstalls by the application id first', async t => {
     const s = setup(t);
+    fs.writeFileSync(path.join(s.dir, 'installed'), '');
     const r = await run('bash', [SCRIPT], { env: { ...s.env, REINSTALL: '1' } });
 
     assert.strictEqual(r.code, 0, r.stderr);
     const calls = readLines(s.calls);
-    const uninstall = calls.indexOf('tizen uninstall -p AprZAARz4r -t UE65TEST');
+    // TVs take the application id: with the package id (AprZAARz4r) they answer "The package is not exist"
+    const uninstall = calls.indexOf('tizen uninstall -p AprZAARz4r.Jellyfin -t UE65TEST');
     assert.ok(uninstall !== -1, calls.join('\n'));
     assert.ok(uninstall < calls.indexOf('tizen install -n Jellyfin.wgt -t UE65TEST'));
+    assert.match(r.stdout, /Uninstalled AprZAARz4r\.Jellyfin/);
+});
+
+test('reinstall when the app is not installed goes on', async t => {
+    const s = setup(t);
+    const r = await run('bash', [SCRIPT], { env: { ...s.env, REINSTALL: '1' } });
+
+    assert.strictEqual(r.code, 0, r.stderr);
+    assert.match(r.stdout, /Not uninstalled \(not installed\?\): The package is not exist\./);
+    assert.match(r.stdout, /Installed AprZAARz4r\.Jellyfin/);
 });
 
 test('fails on a certificate error even if the CLI exits with 0', async t => {
@@ -194,6 +219,16 @@ test('fails on a certificate error even if the CLI exits with 0', async t => {
     assert.strictEqual(r.code, 1);
     assert.match(r.stderr, /Installation failed/);
     assert.match(r.stderr, /HINT: Certificate problem/);
+});
+
+test('another certificate on the TV: hint to reinstall or delete the app', async t => {
+    const s = setup(t, { installOutput: 'app_id[AprZAARz4r.Jellyfin] install failed[118, -11], reason: Author certificate not match :' });
+    const r = await run('bash', [SCRIPT], { env: s.env });
+
+    assert.strictEqual(r.code, 1);
+    assert.match(r.stderr, /HINT: The TV has Jellyfin signed by another certificate/);
+    assert.match(r.stderr, /--reinstall, or delete Jellyfin on the TV/);
+    assert.doesNotMatch(r.stderr, /DUID/, 'not the generic certificate hint');
 });
 
 test('fails if the installation result is unknown', async t => {

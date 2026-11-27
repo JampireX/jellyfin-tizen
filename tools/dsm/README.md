@@ -138,6 +138,7 @@ bash /volume1/docker/jellyfin-tizen/jellyfin-tizen-updater.sh --tv 192.168.1.50 
 | `Host PC IP is …, not this NAS` | На ТВ: Apps → `12345` → IP NAS, затем перезагрузить ТВ |
 | `Developer Mode is off` | Включить режим разработчика (сбрасывается после сброса ТВ и иногда после обновления прошивки) |
 | `installation failed` + `certificate` в `install-*.log` | Нужен сертификат Samsung с DUID этого ТВ. Если сертификат меняли, запустите один раз вручную с `--reinstall` |
+| `Author certificate not match` в `install-*.log` | На ТВ уже стоит Jellyfin с другим сертификатом (из магазина Samsung или прежней сборки): запустите один раз с `--reinstall` или удалите Jellyfin на ТВ (Приложения → Jellyfin → Удалить) |
 | `Can't download Docker image` | Нет интернета или места на диске |
 | Приложение удалили с ТВ | Удалите `state/tv-<IP>.installed` или запустите с `--reinstall` |
 

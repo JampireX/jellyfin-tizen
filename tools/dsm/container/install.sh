@@ -47,7 +47,6 @@ trap show_cli_log EXIT
 
 APP_ID="$(sed -n 's/.*<tizen:application[^>]* id="\([^"]*\)".*/\1/p' "$PACKAGE_DIR/config.xml" | head -1)"
 [ -n "$APP_ID" ] || die "Can't read application id from config.xml"
-PACKAGE_ID="${APP_ID%%.*}"
 
 # Signing profile
 #
@@ -125,28 +124,41 @@ connect_tv
 
 echo "Connected: $SERIAL (${NAME:-unknown})"
 
+# Install permit of the Samsung certificate ("Permit to install applications" in Tizen Studio). Newer TVs don't
+# need it and may not allow writing it, so it's best effort.
 if [ -f "$CERTS_DIR/device-profile.xml" ]; then
-    echo "Pushing device-profile.xml (install permit for the Samsung certificate)"
-    sdb -s "$SERIAL" push "$CERTS_DIR/device-profile.xml" /home/developer
+    if sdb -s "$SERIAL" push "$CERTS_DIR/device-profile.xml" /home/developer/device-profile.xml >/dev/null 2>&1; then
+        echo "Pushed device-profile.xml (install permit)"
+    else
+        echo "device-profile.xml not pushed (not needed on newer TVs)"
+    fi
 fi
 
 # Install
 
 if [ "${REINSTALL:-0}" = 1 ]; then
-    echo "Uninstalling $PACKAGE_ID"
-    tizen uninstall -p "$PACKAGE_ID" -t "$NAME" || true
+    # TVs take the application id here, not the package id
+    echo "Uninstalling $APP_ID"
+    UNINSTALL="$(tizen uninstall -p "$APP_ID" -t "$NAME" 2>&1 </dev/null)" || true
+    if grep -qi 'uninstall completed' <<< "$UNINSTALL"; then
+        echo "Uninstalled $APP_ID"
+    else
+        echo "Not uninstalled (not installed?): $(grep -v '^[[:space:]-]*$' <<< "$UNINSTALL" | grep -viE 'platform log view|total time' | tail -1)"
+    fi
 fi
 
 # Tizen CLI may exit with 0 on failure: check the output
-OUTPUT="$(cd "$OUT_DIR" && tizen install -n "$(basename "$WGT")" -t "$NAME" 2>&1)" || true
+OUTPUT="$(cd "$OUT_DIR" && tizen install -n "$(basename "$WGT")" -t "$NAME" 2>&1 </dev/null)" || true
 echo "$OUTPUT"
 
 disconnect_tv
 
 if grep -qiE 'install failed|failed to install' <<< "$OUTPUT"; then
-    if grep -qi 'certificate' <<< "$OUTPUT"; then
+    if grep -qi 'author certificate not match' <<< "$OUTPUT"; then
+        echo "HINT: The TV has Jellyfin signed by another certificate (from the Samsung store or an older build)." >&2
+        echo "HINT: Run once with --reinstall, or delete Jellyfin on the TV (Apps -> Jellyfin -> Delete) and try again." >&2
+    elif grep -qi 'certificate' <<< "$OUTPUT"; then
         echo "HINT: Certificate problem. On Tizen 8+ use a Samsung certificate with the DUID of this TV (--certs)." >&2
-        echo "HINT: If the app was installed with another certificate, run once with --reinstall." >&2
     fi
     die "Installation failed"
 fi
