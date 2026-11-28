@@ -1,8 +1,8 @@
 /*
  * Jellyfin for Tizen: the adapter between Jellyfin Web and the TV.
  *
- * The adapter is split into modules (see modules.json) that share the `window.JellyfinTizen` namespace. They are
- * loaded by index.html before Jellyfin Web, in the order of modules.json.
+ * The adapter is split into modules (see modules.json) that share the `window.JellyfinTizen` namespace. The build
+ * (gulpfile.js) joins them in the order of modules.json into www/tizen.js, loaded by index.html before Jellyfin Web.
  *
  * NOTE: These files are not transpiled. Keep them ES5: the oldest supported TVs run Chromium 47.
  */
