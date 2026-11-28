@@ -1,34 +1,65 @@
 /*
  * Changes to the UI of Jellyfin Web:
  *   - UI scale: with the fullscreen base screen resolution (ultra-wide screen support), some TVs (e.g. 8K) render the
- *     app in a resolution higher than 1080p, making the UI too small. The fonts are scaled to compensate.
+ *     app in a resolution higher than 1080p, making the UI too small. The fonts are scaled to compensate. The size
+ *     is fixed for the window without the on-screen keyboard: Jellyfin Web sizes the fonts by the window height,
+ *     and the keyboard makes the window lower, which shrank the whole page while typing.
  *   - "Add server" page: the servers found on the network are offered.
+ *   - Quick Connect: the code is shown on the login page instead of in a dialog.
  */
 (function (T) {
     'use strict';
 
-    // Root font size of Jellyfin Web on TVs at 1080p (px): TVs get src/styles/fonts.sized.scss (see loadFonts in
-    // src/index.jsx), 27px for window heights from 1000px, which every scaled window has
+    // Root font size of Jellyfin Web on TVs (px): TVs get src/styles/fonts.sized.scss (see loadFonts in
+    // src/index.jsx), 27px for window heights from 1000px, 20px from 720px
     var TV_FONT_SIZE = 27;
+    var TV_FONT_SIZE_720 = 20;
 
     T.addTexts('en', {
         found: 'Found on your network',
         searching: 'Searching for servers on your network…',
-        none: 'No servers found on your network. Enter the address below.'
+        none: 'No servers found on your network. Enter the address below.',
+        quickConnect: 'Quick Connect',
+        quickConnectHint: 'Enter this code in Jellyfin on a phone or computer: user menu → Quick Connect. The TV then signs in by itself.'
     });
     T.addTexts('ru', {
         found: 'Найдены в локальной сети',
         searching: 'Поиск серверов в локальной сети…',
-        none: 'В локальной сети серверы не найдены. Введите адрес ниже.'
+        none: 'В локальной сети серверы не найдены. Введите адрес ниже.',
+        quickConnect: 'Быстрое подключение',
+        quickConnectHint: 'Введите этот код в Jellyfin на телефоне или компьютере: меню пользователя → Быстрое подключение. Вход на ТВ выполнится сам.'
     });
 
+    var fullWindow = null;
+
+    // Size of the window without the on-screen keyboard, which makes the window lower, not narrower
+    function fullWindowSize() {
+        var width = window.innerWidth;
+        var height = window.innerHeight;
+
+        if (!fullWindow || width !== fullWindow.width || height >= fullWindow.height) {
+            fullWindow = { width: width, height: height };
+        }
+
+        return fullWindow;
+    }
+
+    // The root font size Jellyfin Web would use for the full window (scaled above 1080p), set explicitly
     function updateUiScale() {
-        var scale = Math.min(window.innerWidth, window.innerHeight) / T.BASE_HEIGHT;
+        var size = fullWindowSize();
+        var scale = Math.min(size.width, size.height) / T.BASE_HEIGHT;
+        var fontSize = 0;
         var css = '';
         var style = document.getElementById('tizenUiScale');
 
-        if (scale > 1.05) {
-            css = 'html.layout-tv{font-size:' + (TV_FONT_SIZE * scale).toFixed(2) + 'px}';
+        if (size.height >= 1000) {
+            fontSize = TV_FONT_SIZE * Math.max(1, scale);
+        } else if (size.height >= 720) {
+            fontSize = TV_FONT_SIZE_720;
+        }
+
+        if (fontSize) {
+            css = 'html.layout-tv{font-size:' + fontSize.toFixed(2) + 'px}';
         }
 
         if (!style) {
@@ -42,7 +73,7 @@
         }
 
         if (style.textContent !== css) {
-            console.log('[Tizen] UI scale: ' + scale.toFixed(2));
+            console.log('[Tizen] UI font size: ' + (fontSize ? fontSize.toFixed(2) + 'px' : 'default'));
             style.textContent = css;
         }
     }
@@ -148,7 +179,122 @@
         }
     }
 
+    // Quick Connect: Jellyfin Web shows the code in a dialog (#quickConnectAlert, see authenticateQuickConnect in
+    // apps/legacy/controllers/session/login) and keeps asking the server until the code is authorized. The dialog is
+    // closed at once (its polling goes on) and the code is shown below the Quick Connect button of the login page.
+
+    var QUICK_CONNECT_CSS = [
+        '.tizenQuickConnectCode{margin:1em 0;padding:.8em 1em;border-radius:.3em;background:rgba(255,255,255,.08);text-align:center}',
+        '.tizenQuickConnectTitle{font-size:1.1em}',
+        '.tizenQuickConnectDigits{font-size:3em;font-weight:600;letter-spacing:.15em;margin:.15em 0}'
+    ].join('');
+
+    function webText(key, fallback) {
+        var globalize = T.web && T.web.globalize;
+        var text = globalize ? T.tryCall('globalize', function () {
+            return globalize.translate(key);
+        }) : null;
+        return text && text !== key ? text : fallback;
+    }
+
+    // The Quick Connect button of the shown login page
+    function quickConnectButton() {
+        var buttons = document.querySelectorAll('.btnQuick');
+
+        for (var i = 0; i < buttons.length; i++) {
+            var page = buttons[i].closest ? buttons[i].closest('.page') : null;
+            if (!buttons[i].classList.contains('hide') && (!page || !page.classList.contains('hide'))) {
+                return buttons[i];
+            }
+        }
+
+        return null;
+    }
+
+    // The server forgets a code after 10 minutes
+    var QUICK_CONNECT_CODE_LIFETIME = 10 * 60 * 1000;
+
+    // Remove the shown codes, except a recent one in the view `keep` (closing the dialog goes back in the history,
+    // which shows the login page again)
+    function removeQuickConnectCodes(keep) {
+        var boxes = document.querySelectorAll('.tizenQuickConnectCode');
+        for (var i = 0; i < boxes.length; i++) {
+            if (!keep || !keep.contains(boxes[i]) || T.now() - boxes[i].tizenShownAt > QUICK_CONNECT_CODE_LIFETIME) {
+                boxes[i].parentNode.removeChild(boxes[i]);
+            }
+        }
+    }
+
+    function showQuickConnectCode(button, code) {
+        T.addStyle('tizenQuickConnectStyle', QUICK_CONNECT_CSS);
+        removeQuickConnectCodes();
+
+        var box = document.createElement('div');
+        box.className = 'tizenQuickConnectCode';
+        box.innerHTML = '<div class="tizenQuickConnectTitle"></div><div class="tizenQuickConnectDigits"></div>'
+            + '<div class="fieldDescription"></div>';
+        box.querySelector('.tizenQuickConnectTitle').textContent = webText('QuickConnect', T.t('quickConnect'));
+        box.querySelector('.tizenQuickConnectDigits').textContent = code;
+        box.querySelector('.fieldDescription').textContent = T.t('quickConnectHint');
+        box.tizenShownAt = T.now();
+        button.parentNode.insertBefore(box, button.nextSibling);
+        console.log('[Tizen] Quick Connect code on the login page');
+    }
+
+    function handleQuickConnectDialog(container) {
+        var dialog = container.querySelector && container.querySelector('#quickConnectAlert');
+        var text = dialog && dialog.querySelector('.text');
+        var match = text ? /\d{4,}/.exec(text.textContent.replace(/\s+/g, '')) : null;
+        var button = quickConnectButton();
+        var ok = dialog && dialog.querySelector('.btnOption');
+
+        // Anything unexpected: Jellyfin's dialog stays
+        if (!match || !button || !ok || dialog.tizenHandled) {
+            return;
+        }
+
+        dialog.tizenHandled = true;
+        // Not shown at all (the dialog is opened synchronously on TVs: no animation)
+        container.style.visibility = 'hidden';
+        if (dialog.backdrop) {
+            dialog.backdrop.style.visibility = 'hidden';
+        }
+
+        showQuickConnectCode(button, match[0]);
+
+        function close() {
+            if (dialog.backdrop) {
+                dialog.backdrop.style.visibility = 'hidden';
+            }
+            // Like "Got it": closes the dialog the proper way (focus scope, history), the polling goes on
+            ok.click();
+        }
+
+        if (dialog.classList.contains('opened')) {
+            close();
+        } else {
+            dialog.addEventListener('open', close);
+        }
+    }
+
+    if (window.MutationObserver) {
+        new MutationObserver(function (mutations) {
+            mutations.forEach(function (mutation) {
+                for (var i = 0; i < mutation.addedNodes.length; i++) {
+                    var node = mutation.addedNodes[i];
+                    if (node.nodeType === 1 && node.classList.contains('dialogContainer')) {
+                        T.tryCall('quick connect dialog', function () {
+                            handleQuickConnectDialog(node);
+                        });
+                    }
+                }
+            });
+        }).observe(document.body || document.documentElement, { childList: true });
+    }
+
     window.addEventListener('viewshow', function (e) {
+        // The code of an earlier visit of the login page is gone
+        removeQuickConnectCodes(e.target);
         showFoundServers(e.target);
     });
 })(window.JellyfinTizen);

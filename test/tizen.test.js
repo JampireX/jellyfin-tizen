@@ -268,20 +268,37 @@ test('lifecycle: pause on hide; after 15 min refresh the page in place, after 6 
     assert.strictEqual(shown.refreshes, 1);
 });
 
-// Jellyfin Web on TVs loads fonts.sized.scss: html is 27px at heights from 1000px (the 125% rule of fonts.scss isn't
-// loaded). The UI is scaled from 27px.
-test('UI scale: no-op at 1080p, scaled above (8K with fullscreen), portrait-safe', () => {
+// Jellyfin Web on TVs loads fonts.sized.scss: html is 27px at heights from 1000px, 20px from 720px (the 125% rule of
+// fonts.scss isn't loaded). The adapter sets that size explicitly, scaled above 1080p.
+const uiFontSize = w => w.document.querySelector('#tizenUiScale')?.textContent;
+
+test('UI scale: 27px at 1080p, scaled above (8K with fullscreen), portrait-safe', () => {
     let { w } = makeEnv();
-    assert.strictEqual(w.document.querySelectorAll('#tizenUiScale').length, 0);
+    assert.strictEqual(uiFontSize(w), 'html.layout-tv{font-size:27.00px}');
     ({ w } = makeEnv({ innerWidth: 3840, innerHeight: 2160 }));
-    assert.strictEqual(w.document.querySelector('#tizenUiScale').textContent, 'html.layout-tv{font-size:54.00px}', '2 x 27px');
+    assert.strictEqual(uiFontSize(w), 'html.layout-tv{font-size:54.00px}', '2 x 27px');
     ({ w } = makeEnv({ innerWidth: 2112, innerHeight: 1188 }));
-    assert.strictEqual(w.document.querySelector('#tizenUiScale').textContent, 'html.layout-tv{font-size:29.70px}',
-        'a small scale makes the UI bigger, not smaller than at 1080p');
+    assert.strictEqual(uiFontSize(w), 'html.layout-tv{font-size:29.70px}', 'a small scale makes the UI bigger, not smaller than at 1080p');
     ({ w } = makeEnv({ innerWidth: 2560, innerHeight: 1080 }));
-    assert.strictEqual(w.document.querySelectorAll('#tizenUiScale').length, 0, '21:9 not scaled');
+    assert.strictEqual(uiFontSize(w), 'html.layout-tv{font-size:27.00px}', '21:9 not scaled');
     ({ w } = makeEnv({ innerWidth: 1080, innerHeight: 1920 }));
-    assert.strictEqual(w.document.querySelectorAll('#tizenUiScale').length, 0, 'portrait not scaled');
+    assert.strictEqual(uiFontSize(w), 'html.layout-tv{font-size:27.00px}', 'portrait not scaled');
+    ({ w } = makeEnv({ innerWidth: 1280, innerHeight: 720 }));
+    assert.strictEqual(uiFontSize(w), 'html.layout-tv{font-size:20.00px}', '720p like Jellyfin Web');
+});
+
+test('UI scale: the on-screen keyboard (a lower window) doesn\'t shrink the page', () => {
+    const { w } = makeEnv();
+    const resize = (width, height) => {
+        Object.defineProperty(w, 'innerWidth', { value: width, configurable: true });
+        Object.defineProperty(w, 'innerHeight', { value: height, configurable: true });
+        w.dispatchEvent(new w.Event('resize'));
+    };
+
+    resize(1920, 560); // keyboard open: Jellyfin Web alone would drop to the browser's 16px
+    assert.strictEqual(uiFontSize(w), 'html.layout-tv{font-size:27.00px}');
+    resize(1920, 1080); // closed
+    assert.strictEqual(uiFontSize(w), 'html.layout-tv{font-size:27.00px}');
 });
 
 test('openUrl launches the browser app control', () => {
@@ -416,7 +433,7 @@ test('lifecycle: no reload on the video page even after a long hide', () => {
 
 test('UI scale follows window resizes', () => {
     const { w } = makeEnv();
-    assert.strictEqual(w.document.querySelectorAll('#tizenUiScale').length, 0);
+    assert.strictEqual(uiFontSize(w), 'html.layout-tv{font-size:27.00px}');
 
     Object.defineProperty(w, 'innerWidth', { value: 7680, configurable: true });
     Object.defineProperty(w, 'innerHeight', { value: 4320, configurable: true });
@@ -426,7 +443,86 @@ test('UI scale follows window resizes', () => {
     Object.defineProperty(w, 'innerWidth', { value: 1920, configurable: true });
     Object.defineProperty(w, 'innerHeight', { value: 1080, configurable: true });
     w.dispatchEvent(new w.Event('resize'));
-    assert.strictEqual(w.document.querySelector('#tizenUiScale').textContent, '', 'scale removed');
+    assert.strictEqual(uiFontSize(w), 'html.layout-tv{font-size:27.00px}', 'back to 1080p');
+});
+
+// Quick Connect: Jellyfin Web's dialog (components/dialog + dialogHelper on a TV: opened synchronously)
+function quickConnectDialog(w, code, log) {
+    const container = w.document.createElement('div');
+    container.className = 'dialogContainer';
+    container.innerHTML = '<div id="quickConnectAlert" class="dialog formDialog opened"><div class="formDialogContent">'
+        + `<div class="text">Введите код ${code} для входа</div>`
+        + '<button is="emby-button" type="button" class="btnOption raised button-submit" data-id="ok">Понятно</button></div></div>';
+    const dialog = container.firstChild;
+    dialog.backdrop = w.document.createElement('div');
+    dialog.querySelector('.btnOption').addEventListener('click', () => {
+        log.push('closed');
+        container.remove();
+        dialog.backdrop.remove();
+    });
+    w.document.body.appendChild(dialog.backdrop);
+    w.document.body.appendChild(container);
+    return container;
+}
+
+function loginPage(w) {
+    const page = w.document.createElement('div');
+    page.className = 'page';
+    page.innerHTML = '<form class="manualLoginForm"><button class="raised block btnQuick">Быстрое подключение</button>'
+        + '<button class="raised block btnForgotPassword">Напомнить пароль</button></form>';
+    w.document.body.appendChild(page);
+    return page;
+}
+
+test('Quick Connect: the code is shown on the login page, Jellyfin\'s dialog is closed at once', async () => {
+    const { w } = makeEnv();
+    const page = loginPage(w);
+    const log = [];
+
+    const container = quickConnectDialog(w, '702855', log);
+    // The observer runs before the next paint
+    await Promise.resolve();
+    assert.strictEqual(container.style.visibility, 'hidden', 'never shown');
+    await sleep(0);
+
+    assert.deepStrictEqual(log, ['closed'], 'closed like "Got it": Jellyfin keeps asking the server');
+    const box = page.querySelector('.tizenQuickConnectCode');
+    assert.ok(box, 'code on the page');
+    assert.strictEqual(box.previousElementSibling, page.querySelector('.btnQuick'), 'below the Quick Connect button');
+    assert.strictEqual(box.querySelector('.tizenQuickConnectDigits').textContent, '702855');
+    assert.match(box.textContent, /^Quick Connect702855Enter this code/, 'title, code and the hint (in the language of the UI)');
+
+    // A new code replaces it
+    quickConnectDialog(w, '111222', log);
+    await sleep(0);
+    assert.strictEqual(page.querySelectorAll('.tizenQuickConnectCode').length, 1);
+    assert.strictEqual(page.querySelector('.tizenQuickConnectDigits').textContent, '111222');
+
+    // Going back in the history (closing the dialog) shows the page again: the code stays; another page removes it
+    page.dispatchEvent(new w.Event('viewshow', { bubbles: true }));
+    assert.ok(page.querySelector('.tizenQuickConnectCode'));
+    const home = w.document.createElement('div');
+    w.document.body.appendChild(home);
+    home.dispatchEvent(new w.Event('viewshow', { bubbles: true }));
+    assert.strictEqual(page.querySelector('.tizenQuickConnectCode'), null);
+});
+
+test('Quick Connect: other dialogs, or no login page, are left to Jellyfin Web', async () => {
+    const { w } = makeEnv();
+    const log = [];
+    const container = quickConnectDialog(w, '702855', log);
+    await sleep(0);
+    assert.deepStrictEqual(log, [], 'no login page: the dialog stays');
+    assert.strictEqual(container.style.visibility, '');
+
+    loginPage(w);
+    const other = w.document.createElement('div');
+    other.className = 'dialogContainer';
+    other.innerHTML = '<div id="otherAlert" class="dialog opened"><div class="text">Код 123456</div><button class="btnOption">OK</button></div>';
+    w.document.body.appendChild(other);
+    await sleep(0);
+    assert.strictEqual(other.style.visibility, '');
+    assert.strictEqual(w.document.querySelector('.tizenQuickConnectCode'), null);
 });
 
 // Server discovery
