@@ -174,6 +174,7 @@ esac`);
             JELLYFIN_TIZEN_TV_API_PORT: String(port),
             JELLYFIN_TIZEN_RELEASES_URL: `http://127.0.0.1:${port}/dl`,
             JELLYFIN_TIZEN_LATEST_URL: `http://127.0.0.1:${port}/latest`,
+            JELLYFIN_TIZEN_SERVER_TIMEOUT: '2',
             JELLYFIN_TIZEN_ARP_FILE: path.join(fake, 'arp'),
             JELLYFIN_TIZEN_WAKE_WAIT: '4',
             JELLYFIN_TIZEN_WAKE_POLL: '1',
@@ -336,7 +337,7 @@ test('failed installation: exit code 1, no retry until --install-retry passes', 
     assert.ok(fs.existsSync(path.join(ctx.work, 'state', `tv-${TV1}.installed`)), 'retried and installed');
 });
 
-test('Jellyfin server unreachable: nothing is done', async t => {
+test('Jellyfin server never seen and unreachable: nothing is done (asked twice)', async t => {
     const ctx = await setup(t);
     ctx.state.server = null;
 
@@ -344,8 +345,23 @@ test('Jellyfin server unreachable: nothing is done', async t => {
 
     assert.strictEqual(r.code, 0);
     assert.ok(ctx.log().some(l => l.endsWith('is unreachable: update check skipped')));
-    assert.deepStrictEqual(ctx.requests.map(r => r.url), ['/System/Info/Public']);
+    assert.deepStrictEqual(ctx.requests.map(r => r.url), ['/System/Info/Public', '/System/Info/Public']);
     assert.deepStrictEqual(ctx.dockerCalls(), []);
+});
+
+test('Jellyfin server unreachable (e.g. busy at night): the build of its last known version is installed', async t => {
+    const ctx = await setup(t);
+    ctx.state.tvs[TV1].off = true;
+    assert.strictEqual((await ctx.run()).code, 0);
+    assert.strictEqual(fs.readFileSync(path.join(ctx.work, 'state', 'server-version'), 'utf8').trim(), '12.4.0');
+
+    // A new build while the server doesn't answer
+    ctx.state.server = null;
+    ctx.state.tvs[TV1].off = false;
+    const r = await ctx.run();
+    assert.strictEqual(r.code, 0, r.stderr);
+    assert.ok(ctx.log().some(l => l.endsWith('is unreachable: using its last known version 12.4.0')), ctx.log().join('\n'));
+    assert.strictEqual(fs.readFileSync(path.join(ctx.work, 'state', `tv-${TV1}.installed`), 'utf8').trim(), 'websha:tizen1');
 });
 
 test('server 12.4.0 uses tag v12.4.0, then v12.4; a missing build is reported', async t => {

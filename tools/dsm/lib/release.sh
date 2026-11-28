@@ -12,9 +12,20 @@ build_id() {
     [ -n "$web_sha" ] && [ -n "$tizen_id" ] && echo "$web_sha:$tizen_id"
 }
 
-# Prints the Jellyfin server version, e.g. 12.4.0
+SERVER_TIMEOUT="${JELLYFIN_TIZEN_SERVER_TIMEOUT:-10}" # seconds per try (the override is for tests only)
+
+# Prints the Jellyfin server version, e.g. 12.4.0. Two tries: at night the server may answer slowly (scheduled
+# tasks, a database optimization) or restart.
 server_version() {
-    curl -fsS --max-time 5 "${1%/}/System/Info/Public" 2>/dev/null | json_value Version
+    local version try
+
+    for try in 1 2; do
+        version="$(curl -fsS --max-time "$SERVER_TIMEOUT" "${1%/}/System/Info/Public" 2>/dev/null | json_value Version)"
+        [ -z "$version" ] || { echo "$version"; return 0; }
+        [ "$try" = 2 ] || sleep 2
+    done
+
+    return 1
 }
 
 # Prints the tag of the latest Jellyfin Web release (via redirect, no API rate limits)

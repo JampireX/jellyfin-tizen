@@ -232,14 +232,22 @@ fi
 WEB_TAGS=()
 
 if [ -n "$SERVER" ]; then
-    version="$(server_version "$SERVER")"
+    if version="$(server_version "$SERVER")"; then
+        set_status server "Jellyfin server $SERVER: version $version"
+        echo "$version" > "$STATE_DIR/server-version"
+    else
+        # The app doesn't need the server to be installed: the last known version is enough (e.g. a server busy or
+        # restarting at night, within the hours of --wake)
+        version="$(cat "$STATE_DIR/server-version" 2>/dev/null)"
 
-    if [ -z "$version" ]; then
-        set_status server "Jellyfin server $SERVER is unreachable: update check skipped"
-        exit 0
+        if ! [[ "$version" =~ ^[0-9]+\.[0-9]+ ]]; then
+            set_status server "Jellyfin server $SERVER is unreachable: update check skipped"
+            exit 0
+        fi
+
+        set_status server "Jellyfin server $SERVER is unreachable: using its last known version $version"
     fi
 
-    set_status server "Jellyfin server $SERVER: version $version"
     mapfile -t WEB_TAGS < <(web_tags_for_version "$version")
 elif [ -n "$WEB_REF" ]; then
     WEB_TAGS=("$WEB_REF")
