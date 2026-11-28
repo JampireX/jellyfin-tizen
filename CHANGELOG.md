@@ -16,6 +16,7 @@ Based on [jellyfin/jellyfin-tizen](https://github.com/jellyfin/jellyfin-tizen) a
 - **Remote**: media keys registered in one batch; the Pause key works. During video: red - subtitles, green - audio track, yellow - playback info, blue - aspect ratio, 0-9 - jump to 0-90 %, Channel ▲▼ - next/previous episode.
 - **Screensavers**: the TV screensaver is off during playback; OLED TVs get the Jellyfin logo screensaver by default.
 - **Standby**: playback pauses when the app is hidden; the page is refreshed in place after 15 min, the app reloaded after 6 h.
+- **Sign-in**: the Quick Connect code is shown on the login page (no dialog to close); the on-screen keyboard no longer shrinks the page while typing.
 - No hang on the splash screen if a TV API doesn't answer; the right UI size on 4K and 8K windows; external links open in the TV browser; the TV model is the device name; texts of the app in the language chosen in Jellyfin.
 - Every build has its own version.
 
@@ -31,6 +32,6 @@ Based on [jellyfin/jellyfin-tizen](https://github.com/jellyfin/jellyfin-tizen) a
 - Dependency-free build for Jellyfin Web 10.9+ with clear errors; CSP allows `blob:` (subtitle workers, comics reader). The adapter modules are joined into one `www/tizen.js` with a source map; only the files in `tools/app-files.txt` go into the package.
 - GitHub Actions publish a build for every Jellyfin Web release (`jellyfin-tizen-<web tag>`) and the NAS updater image (`ghcr.io/jampirex/jellyfin-tizen-updater`).
 - `tools/certificate-app`: a Windows app (Tauri) that creates the Samsung certificate straight into a chosen folder, e.g. the certificate folder on the NAS; `tools/certificate`: the same as a Python script.
-- `tools/dsm`: keep TVs up to date from a Synology NAS (Container Manager project): download, sign and install the build matching the server, DSM notifications. Night updates: a TV that is off is woken with Wake-on-LAN within the chosen hours, updated and turned off again. `UPDATE_CHANNEL=release` installs only stable releases.
+- `tools/dsm`: keep TVs up to date from a Synology NAS (Container Manager project): download, sign and install the build matching the server, DSM notifications. Night updates: a TV that is off is woken with Wake-on-LAN within the chosen hours, updated and turned off again (verified on a QE55Q77A). A Jellyfin server that is busy or restarting doesn't skip the update: its last known version is used. `UPDATE_CHANNEL=release` installs only stable releases.
 - Stable releases `v<app version>` (the Release workflow) with the app, its notes and the certificate app; the builds `jellyfin-tizen-<web tag>` are updated in place, so a download never sees a half-replaced build.
 - Tests: adapter with a fake TV, AVPlay player, real Jellyfin Web boot in CI, packaging, NAS scripts, certificate tool.
