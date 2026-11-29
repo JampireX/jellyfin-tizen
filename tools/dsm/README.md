@@ -8,8 +8,8 @@ Container Manager: проект jellyfin-tizen-updater (контейнер ра�
   каждые CHECK_INTERVAL секунд:
   1. версия сервера Jellyfin → нужная сборка, проверка по build-info.env (~300 байт)
   2. есть ТВ без этой сборки, и он готов? иначе ждать
-  3. скачать сборку → через Docker NAS скачать образ Tizen SDK (один раз) и запустить SDK-контейнер →
-     подписать и установить → уведомление в DSM
+  3. скачать сборку → через Docker NAS скачать образ Tizen SDK (один раз) → подписать и установить
+     в SDK-контейнере jellyfin-tizen-sdk (он работает постоянно) → уведомление в DSM
 ```
 
 Сертификат и пароль остаются на NAS: в GitHub публикуется неподписанная сборка.
@@ -185,7 +185,7 @@ cd /volume1/docker/jellyfin-tizen && sudo docker compose up -d
 | `Invalid certificate chain` в `install-*.log` | Сертификат не содержит DUID этого ТВ: перевыпустить с его DUID |
 | `Can't download Docker image` | Нет интернета или места на диске (`timed out after 60 min` — очень медленная сеть) |
 | `installation timed out` | ТВ перестал отвечать посреди установки (выключили, пропала сеть): повтор через `INSTALL_RETRY` минут. Подробности — в `install-*.log` |
-| `author.p12 not found in /certs: is CERTS_DIR under WORK_DIR…` в `install-*.log` | `CERTS_DIR` указан вне папки данных: SDK-контейнер видит пути NAS, держите сертификат в `/volume1/docker/jellyfin-tizen/certs` |
+| Контейнер `jellyfin-tizen-sdk` в Container Manager | Это SDK-контейнер апдейтера: он запускается один раз и работает постоянно (простаивает между обновлениями). Раньше на каждую установку запускался временный контейнер, и DSM после каждого обновления сообщал «контейнер неожиданно завершил работу». Не останавливайте его вручную; если удалить — апдейтер создаст заново |
 
 ## Без Container Manager
 

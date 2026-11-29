@@ -4,7 +4,7 @@ services:
     image: ghcr.io/jampirex/jellyfin-tizen-updater:latest
     container_name: jellyfin-tizen-updater
     restart: unless-stopped
-    # On stop the updater removes the SDK container and its files: give it time (Docker waits 10 s by default)
+    # On stop the updater stops a running installation and removes its files: give it time (Docker waits 10 s by default)
     stop_grace_period: 2m
     # The TV accepts connections only from its Host PC IP: the NAS
     network_mode: host

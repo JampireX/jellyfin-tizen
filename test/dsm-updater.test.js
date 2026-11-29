@@ -92,8 +92,9 @@ async function setup(t, { workName = 'work' } = {}) {
     // Fake DSM notification tools (on PATH with dsm(ctx); in the Docker image they are only on the NAS)
     const dsmBin = path.join(dir, 'dsm-bin');
 
-    // Fake docker: logs calls, keeps the image state in a file. Switches in fake/: pull-fails, pull-hangs,
-    // run-rc-<ip> (the installation fails with this code), run-hang-<ip>, on-run (a script run by an installation)
+    // Fake docker: logs calls, keeps the image and the SDK container (fake/sdk) in files. Switches in fake/:
+    // pull-fails, pull-hangs, run-rc-<ip> (the installation fails with this code), run-hang-<ip>, on-run (a script
+    // run by an installation)
     fakeBin(bin, 'docker', `
 echo "docker $*" >> "${fake}/docker.log"
 case "$1" in
@@ -101,7 +102,24 @@ case "$1" in
     image) [ -f "${fake}/image" ] ;;
     pull) [ ! -f "${fake}/pull-hangs" ] || exec sleep 30; [ ! -f "${fake}/pull-fails" ] && touch "${fake}/image" ;;
     rmi) rm -f "${fake}/image" ;;
-    rm) exit 0 ;;
+    inspect) [ -f "${fake}/sdk" ] && echo "true ${IMAGE}" ;;
+    rm) rm -f "${fake}/sdk" ;;
+    cp) src="\${2%/.}"; echo "$src" > "${fake}/copied-\${3##*/}" ;;
+    exec)
+        [ -f "${fake}/sdk" ] || { echo "no such container" >&2; exit 1; }
+        case "$*" in *" bash /tmp/jellyfin-tizen/scripts/"*) ;; *) exit 0 ;; esac
+        ip=""
+        for a in "$@"; do
+            case "$a" in TV_IP=*) ip="\${a#TV_IP=}" ;; esac
+        done
+        pkg="$(cat "${fake}/copied-package" 2>/dev/null)"
+        echo "USE_CUSTOM_CERT=$USE_CUSTOM_CERT AUTHOR_PASSWORD=$AUTHOR_PASSWORD DISTRIBUTOR_PASSWORD=$DISTRIBUTOR_PASSWORD" >> "${fake}/run-env.log"
+        case "$*" in *"/scripts/duid.sh") [ ! -f "${fake}/run-rc-$ip" ] || exit 1; echo "DUID-\${ip//./-}"; exit 0 ;; esac
+        [ -f "$pkg/config.xml" ] || { echo "no package" >&2; exit 3; }
+        [ ! -f "${fake}/on-run" ] || bash "${fake}/on-run"
+        [ ! -f "${fake}/run-hang-$ip" ] || exec sleep 30
+        [ ! -f "${fake}/run-rc-$ip" ] || exit "$(cat "${fake}/run-rc-$ip")"
+        echo "Installed" ;;
     run)
         case "$*" in *"--pid=host"*)
             echo "LEVEL=$LEVEL TITLE=$TITLE MESSAGE=$MESSAGE ARGS=$*" >> "${fake}/host-notify.log"
@@ -114,17 +132,9 @@ case "$1" in
                 *) echo "ERROR: Set TV_IP (the address of the TV) in the environment of the container" >&2; exit 1 ;;
             esac ;;
         esac
-        ip="" pkg=""
-        for a in "$@"; do
-            case "$a" in TV_IP=*) ip="\${a#TV_IP=}" ;; *:/work/package:ro) pkg="\${a%:/work/package:ro}" ;; esac
-        done
-        echo "USE_CUSTOM_CERT=$USE_CUSTOM_CERT AUTHOR_PASSWORD=$AUTHOR_PASSWORD DISTRIBUTOR_PASSWORD=$DISTRIBUTOR_PASSWORD" >> "${fake}/run-env.log"
-        case "$*" in *" /scripts/duid.sh") [ ! -f "${fake}/run-rc-$ip" ] || exit 1; echo "DUID-\${ip//./-}"; exit 0 ;; esac
-        [ -f "$pkg/config.xml" ] || { echo "no package" >&2; exit 3; }
-        [ ! -f "${fake}/on-run" ] || bash "${fake}/on-run"
-        [ ! -f "${fake}/run-hang-$ip" ] || exec sleep 30
-        [ ! -f "${fake}/run-rc-$ip" ] || exit "$(cat "${fake}/run-rc-$ip")"
-        echo "Installed" ;;
+        # The SDK container: started once, kept running
+        case "$*" in *"--entrypoint sleep ${IMAGE} infinity") touch "${fake}/sdk"; exit 0 ;; esac
+        echo "unexpected docker run" >&2; exit 1 ;;
 esac`);
     fakeBin(bin, 'uname', '[ "$1" = -m ] && echo x86_64 || /bin/uname "$@"');
 
@@ -161,6 +171,9 @@ esac`);
         notifications: () => readLines(path.join(fake, 'synodsmnotify.log')),
         logEntries: () => readLines(path.join(fake, 'synologset1.log')),
         dockerCalls: () => readLines(path.join(fake, 'docker.log')),
+        // Scripts run in the SDK container: `docker exec ... bash /tmp/jellyfin-tizen/scripts/<script>`
+        scriptRuns: (script = '') => readLines(path.join(fake, 'docker.log')).filter(c => c.startsWith('docker exec ') && c.includes(` bash /tmp/jellyfin-tizen/scripts/${script}`)),
+        sdkStarts: () => readLines(path.join(fake, 'docker.log')).filter(c => c.startsWith('docker run -d --name jellyfin-tizen-sdk ')),
         log: () => readLines(path.join(work, 'logs', 'updater.log')),
         tarballRequests: () => requests.filter(r => r.url.endsWith('.tar.gz')).length,
         reset() {
@@ -203,26 +216,38 @@ function assertNoTraces(ctx) {
     assert.ok(!ctx.dockerCalls().some(c => c.startsWith('docker rmi')), 'the image is never removed by default');
 }
 
-test('installs a new build, then removes the container and the files, keeps the image', async t => {
+test('installs a new build in the SDK container that stays running, removes the files, keeps the image', async t => {
     const ctx = await setup(t);
     const r = await ctx.run();
 
     assert.strictEqual(r.code, 0, r.stderr);
 
     const calls = ctx.dockerCalls();
-    const run = calls.find(c => c.startsWith('docker run '));
-    assert.ok(run, calls.join('\n'));
-    assert.match(run, / --rm /);
-    assert.match(run, / --network host /);
-    assert.match(run, /:\/work\/package:ro /);
-    assert.match(run, /:\/scripts:ro /);
-    assert.match(run, / -e TV_IP=127\.0\.0\.1 /);
-    assert.match(run, / vitalets\/tizen-webos-sdk:3\.0 \/scripts\/install\.sh$/);
+    // DSM reports every container that exits as "stopped unexpectedly": the SDK container is started once (no
+    // --rm, nothing of the NAS mounted) and the script is run in it
+    const start = ctx.sdkStarts()[0];
+    assert.ok(start, calls.join('\n'));
+    assert.match(start, / --restart unless-stopped /);
+    assert.match(start, / --network host /);
+    assert.ok(!start.includes(' --rm ') && !start.includes(' -v '), start);
+    assert.match(start, / --entrypoint sleep vitalets\/tizen-webos-sdk:3\.0 infinity$/);
 
-    const name = run.match(/--name (\S+)/)[1];
-    const order = [`docker pull -q ${IMAGE}`, run, `docker rm -f ${name}`].map(c => calls.indexOf(c));
+    const run = ctx.scriptRuns('install.sh')[0];
+    assert.ok(run, calls.join('\n'));
+    assert.match(run, / -e TV_IP=127\.0\.0\.1 /);
+    assert.match(run, / -e PACKAGE_DIR=\/tmp\/jellyfin-tizen\/package /);
+    assert.match(run, / jellyfin-tizen-sdk bash \/tmp\/jellyfin-tizen\/scripts\/install\.sh$/);
+
+    const copies = calls.filter(c => c.startsWith('docker cp ')).map(c => c.split(' ').at(-1));
+    assert.deepStrictEqual(copies, ['jellyfin-tizen-sdk:/tmp/jellyfin-tizen/scripts', 'jellyfin-tizen-sdk:/tmp/jellyfin-tizen/package']);
+
+    const order = [`docker pull -q ${IMAGE}`, start, calls.find(c => c.startsWith('docker cp ')), run].map(c => calls.indexOf(c));
     assert.ok(order.every(i => i !== -1), calls.join('\n'));
-    assert.deepStrictEqual(order, [...order].sort((a, b) => a - b), 'pull -> run -> rm');
+    assert.deepStrictEqual(order, [...order].sort((a, b) => a - b), 'pull -> start -> copy -> run');
+    // (the script of the cleanup has several lines in the log)
+    assert.match(calls.filter(c => c.startsWith('docker ')).at(-1), /^docker exec -u 0 .* jellyfin-tizen-sdk sh -c /, 'the files of the run are removed from the container');
+    assert.ok(!calls.slice(calls.indexOf(start)).some(c => c.startsWith('docker rm ')), 'the container is not removed after the run');
+    assert.ok(fs.existsSync(path.join(ctx.fake, 'sdk')), 'container kept');
     assert.ok(fs.existsSync(path.join(ctx.fake, 'image')), 'image kept');
 
     assert.strictEqual(fs.readFileSync(path.join(ctx.work, 'state', `tv-${TV1}.installed`), 'utf8').trim(), 'websha:tizen1');
@@ -307,7 +332,7 @@ test('a TV that is not ready any more right before the installation is skipped, 
     const r = await ctx.run();
 
     assert.strictEqual(r.code, 0, r.stderr);
-    assert.ok(!ctx.dockerCalls().some(c => c.includes('/scripts/install.sh')), 'not installed');
+    assert.deepStrictEqual(ctx.scriptRuns('install.sh'), [], 'not installed');
     assert.ok(!fs.existsSync(path.join(ctx.work, 'state', `tv-${TV1}.failed`)), 'no failure recorded');
     assert.ok(ctx.log().some(l => l.endsWith(`TV ${TV1}: off or unreachable, update to 12.4.0 is pending`)), ctx.log().join('\n'));
     assertNoTraces(ctx);
@@ -434,13 +459,14 @@ test('two TVs: the image is pulled once', async t => {
     assert.strictEqual(r.code, 0, r.stderr);
     const calls = ctx.dockerCalls();
     assert.strictEqual(calls.filter(c => c.startsWith('docker pull')).length, 1);
-    assert.strictEqual(calls.filter(c => c.startsWith('docker run')).length, 2);
+    assert.strictEqual(ctx.sdkStarts().length, 1, 'one SDK container for both');
+    assert.strictEqual(ctx.scriptRuns('install.sh').length, 2);
     assert.ok(fs.existsSync(path.join(ctx.work, 'state', `tv-${TV1}.installed`)));
     assert.ok(fs.existsSync(path.join(ctx.work, 'state', `tv-${TV2}.installed`)));
     assertNoTraces(ctx);
 });
 
-test('a downloaded image is reused: no second download', async t => {
+test('a downloaded image and the running SDK container are reused', async t => {
     const ctx = await setup(t);
     assert.strictEqual((await ctx.run()).code, 0);
     ctx.state.releases['jellyfin-tizen-v12.4'] = makeRelease(ctx.dir, 'tizen2');
@@ -448,17 +474,27 @@ test('a downloaded image is reused: no second download', async t => {
 
     assert.strictEqual((await ctx.run()).code, 0);
     const calls = ctx.dockerCalls();
-    assert.ok(calls.some(c => c.startsWith('docker run ')), 'installed');
+    assert.strictEqual(ctx.scriptRuns('install.sh').length, 1, 'installed');
     assert.ok(!calls.some(c => c.startsWith('docker pull')), 'not downloaded again');
+    assert.deepStrictEqual(ctx.sdkStarts(), [], 'the container of the first run is used');
     assert.ok(fs.existsSync(path.join(ctx.fake, 'image')));
+
+    // The container was stopped or removed meanwhile: started again
+    fs.rmSync(path.join(ctx.fake, 'sdk'));
+    ctx.state.releases['jellyfin-tizen-v12.4'] = makeRelease(ctx.dir, 'tizen3');
+    ctx.reset();
+    assert.strictEqual((await ctx.run()).code, 0);
+    assert.strictEqual(ctx.sdkStarts().length, 1);
+    assert.strictEqual(ctx.scriptRuns('install.sh').length, 1);
 });
 
 test('--remove-image removes the image after use; --keep-image is still accepted', async t => {
     const ctx = await setup(t);
 
     assert.strictEqual((await ctx.run('--remove-image')).code, 0);
-    assert.ok(ctx.dockerCalls().at(-1) === `docker rmi ${IMAGE}`);
+    assert.deepStrictEqual(ctx.dockerCalls().slice(-3), ['docker rm -f jellyfin-tizen-sdk', `docker image inspect ${IMAGE}`, `docker rmi ${IMAGE}`]);
     assert.ok(!fs.existsSync(path.join(ctx.fake, 'image')));
+    assert.ok(!fs.existsSync(path.join(ctx.fake, 'sdk')), 'the SDK container goes with the image');
 
     ctx.state.releases['jellyfin-tizen-v12.4'] = makeRelease(ctx.dir, 'tizen2');
     assert.strictEqual((await ctx.run('--keep-image')).code, 0, 'old option still works');
@@ -472,7 +508,7 @@ test('image download failure: no installation, failure recorded', async t => {
     const r = await ctx.run();
 
     assert.strictEqual(r.code, 1);
-    assert.ok(!ctx.dockerCalls().some(c => c.startsWith('docker run')));
+    assert.deepStrictEqual(ctx.scriptRuns(), []);
     assert.ok(ctx.log().some(l => l.includes("Can't download Docker image")));
     assertNoTraces(ctx);
 });
@@ -487,8 +523,8 @@ test('a hanging installation is stopped after its time limit and its container r
     assert.strictEqual(r.code, 1);
     assert.ok(Date.now() - begin < 15000, 'not waiting for the hang');
     const calls = ctx.dockerCalls();
-    const name = calls.find(c => c.startsWith('docker run ')).match(/--name (\S+)/)[1];
-    assert.ok(calls.includes(`docker rm -f ${name}`), calls.join('\n'));
+    // The stopped `docker exec` leaves the script running in the container: a new container next time
+    assert.strictEqual(calls.at(-1), 'docker rm -f jellyfin-tizen-sdk', calls.join('\n'));
     assert.ok(ctx.log().some(l => l.includes(`ERROR: TV ${TV1}: installation timed out`)), ctx.log().join('\n'));
     assert.ok(fs.existsSync(path.join(ctx.work, 'state', `tv-${TV1}.failed`)), 'a failure: retried later');
     assertNoTraces(ctx);
@@ -520,8 +556,7 @@ test('TERM during an installation: stops at once, removes the container, the fil
     assert.strictEqual(r.code, 130, r.stderr);
     assert.ok(Date.now() - begin < 10000, 'the trap runs at once, not after the docker command');
     const calls = ctx.dockerCalls();
-    const name = calls.find(c => c.startsWith('docker run ')).match(/--name (\S+)/)[1];
-    assert.strictEqual(calls.at(-1), `docker rm -f ${name}`);
+    assert.strictEqual(calls.at(-1), 'docker rm -f jellyfin-tizen-sdk');
     assert.ok(!fs.existsSync(path.join(ctx.work, 'state', `tv-${TV1}.installed`)));
     assertNoTraces(ctx);
 });
@@ -535,7 +570,7 @@ test('a build that is being replaced (tarball of another build): no failure, ins
 
     assert.strictEqual(r.code, 0, r.stderr);
     assert.strictEqual(ctx.tarballRequests(), 1);
-    assert.ok(!ctx.dockerCalls().some(c => c.startsWith('docker run')), 'not installed');
+    assert.deepStrictEqual(ctx.scriptRuns(), [], 'not installed');
     assert.ok(!fs.existsSync(path.join(ctx.work, 'state', `tv-${TV1}.failed`)), 'no failure recorded');
     assert.deepStrictEqual(ctx.notifications(), [], 'no notification');
     assert.ok(ctx.log().some(l => l.includes('Build jellyfin-tizen-v12.4 is being replaced')), ctx.log().join('\n'));
@@ -578,9 +613,10 @@ test('certificate passwords reach the container environment, not the command lin
 
     assert.strictEqual(r.code, 0, r.stderr);
     assert.deepStrictEqual(readLines(path.join(ctx.fake, 'run-env.log')), ['USE_CUSTOM_CERT=1 AUTHOR_PASSWORD=s3cret=1 DISTRIBUTOR_PASSWORD=d1str']);
-    const run = ctx.dockerCalls().find(c => c.startsWith('docker run '));
-    assert.ok(run.includes(`${certs}:/certs:ro`));
-    assert.ok(!run.includes('s3cret') && !run.includes('d1str'), 'passwords are not in the arguments');
+    const run = ctx.scriptRuns('install.sh')[0];
+    assert.match(run, / -e CERTS_DIR=\/tmp\/jellyfin-tizen\/certs /);
+    assert.ok(ctx.dockerCalls().includes(`docker cp ${certs}/. jellyfin-tizen-sdk:/tmp/jellyfin-tizen/certs`), 'the certificate is copied in');
+    assert.ok(!ctx.dockerCalls().some(c => c.includes('s3cret') || c.includes('d1str')), 'passwords are not in the arguments');
 });
 
 test('passwords.env: a password ending with = is kept', async t => {
@@ -613,7 +649,7 @@ test('--reinstall installs even if up to date and passes REINSTALL=1', async t =
     ctx.reset();
 
     assert.strictEqual((await ctx.run('--reinstall')).code, 0);
-    assert.ok(ctx.dockerCalls().some(c => c.startsWith('docker run ') && c.includes(' -e REINSTALL=1 ')));
+    assert.ok(ctx.scriptRuns('install.sh').some(c => c.includes(' -e REINSTALL=1 ')));
 });
 
 test('another active run holds the lock: exits immediately', async t => {
@@ -724,7 +760,7 @@ test('rejects invalid arguments', async t => {
     assert.deepStrictEqual(ctx.requests, [], 'nothing is queried on invalid arguments');
 });
 
-test('--duid prints the DUID of each TV, removes the containers, keeps the image', async t => {
+test('--duid prints the DUID of each TV, keeps the image', async t => {
     const ctx = await setup(t);
     ctx.state.tvs[TV2] = {};
 
@@ -734,9 +770,8 @@ test('--duid prints the DUID of each TV, removes the containers, keeps the image
     assert.strictEqual(r.stdout, `${TV1} DUID-127-0-0-1\n${TV2} DUID-127-0-0-2\n`);
 
     const calls = ctx.dockerCalls();
-    const runs = calls.filter(c => c.startsWith('docker run '));
-    assert.strictEqual(runs.length, 2);
-    assert.ok(runs.every(c => c.endsWith(' /scripts/duid.sh') && c.includes(' --rm ')));
+    assert.strictEqual(ctx.scriptRuns('duid.sh').length, 2);
+    assert.strictEqual(ctx.sdkStarts().length, 1);
     assert.ok(!calls.some(c => c.startsWith('docker rmi')));
     assert.ok(fs.existsSync(path.join(ctx.fake, 'image')));
     assert.strictEqual(ctx.tarballRequests(), 0, 'no build is downloaded');
@@ -917,7 +952,7 @@ test('the container scripts can come from another directory (Docker image)', asy
     const r = await ctx.run({ env: { JELLYFIN_TIZEN_CONTAINER_DIR: scripts } });
 
     assert.strictEqual(r.code, 0, r.stderr);
-    assert.ok(ctx.dockerCalls().some(c => c.startsWith('docker run ') && c.includes(` -v ${scripts}:/scripts:ro `)));
+    assert.ok(ctx.dockerCalls().includes(`docker cp ${scripts}/. jellyfin-tizen-sdk:/tmp/jellyfin-tizen/scripts`));
 });
 
 // Stable releases (--channel release)
@@ -1020,7 +1055,7 @@ test('--wake: also a TV that opened Jellyfin by itself; turned off even if the i
 
     const r = await ctx.run('--wake', '0-24');
     assert.strictEqual(r.code, 1);
-    assert.ok(ctx.dockerCalls().some(c => c.startsWith('docker run ')), 'installed though Jellyfin is on the screen');
+    assert.strictEqual(ctx.scriptRuns('install.sh').length, 1, 'installed though Jellyfin is on the screen');
     assert.strictEqual(ctx.state.tvs[TV1].powerOffs, 1, 'turned off after the failure');
 });
 

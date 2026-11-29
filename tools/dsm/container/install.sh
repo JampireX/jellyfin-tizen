@@ -7,17 +7,15 @@
 #   USE_CUSTOM_CERT       1: sign with /certs/author.p12 + distributor.p12, 0: sample Tizen certificate
 #   AUTHOR_PASSWORD, DISTRIBUTOR_PASSWORD
 #   REINSTALL             1: uninstall the app first (required when the certificate changed)
-# Mounts:
-#   /work/package (ro)    app files
-#   /work/out             signed package
-#   /certs (ro)           certificate, optional device-profile.xml (install permit)
+#   PACKAGE_DIR           app files (copied into the container by the updater)
+#   OUT_DIR               signed package
+#   CERTS_DIR             certificate, optional device-profile.xml (install permit)
 
 set -euo pipefail
 
 # shellcheck source=connect.sh
 . "$(dirname "${BASH_SOURCE[0]}")/connect.sh"
 
-# Overrides are for tests only
 PACKAGE_DIR="${PACKAGE_DIR:-/work/package}"
 OUT_DIR="${OUT_DIR:-/work/out}"
 CERTS_DIR="${CERTS_DIR:-/certs}"
@@ -77,10 +75,8 @@ SIGN=()
 if [ "${USE_CUSTOM_CERT:-0}" = 1 ]; then
     command -v openssl >/dev/null || die "openssl not found in the Tizen SDK image"
 
-    # The updater found the files, but Docker of the NAS mounts its own path: in Docker mode a CERTS_DIR outside
-    # WORK_DIR (mounted at the same path) is an empty directory here
     for file in author.p12 distributor.p12; do
-        [ -f "$CERTS_DIR/$file" ] || die "$file not found in $CERTS_DIR: is CERTS_DIR under WORK_DIR in Docker mode?"
+        [ -f "$CERTS_DIR/$file" ] || die "$file not found in $CERTS_DIR (the certificate directory was not copied to the SDK container)"
     done
 
     check_keystore "$CERTS_DIR/author.p12" "${AUTHOR_PASSWORD:-}"

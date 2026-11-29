@@ -151,7 +151,7 @@ fi
 
 TMP=""
 
-# On exit, also on TERM (docker stop) and INT: stop the running docker/curl command, remove the SDK container,
+# On exit, also on TERM (docker stop) and INT: stop the running docker/curl command, remove the SDK container of a running installation,
 # the temporary files and the lock
 cleanup() {
     # A second signal must not cut the cleanup short
@@ -413,7 +413,7 @@ for ip in "${READY[@]}"; do
     [ "$REINSTALL" != 1 ] || clear_installed_build "$ip"
 
     rc=0
-    docker_install "$ip" "$TMP/package" "$TMP/out" > "$install_log" 2>&1 || rc=$?
+    docker_install "$ip" "$TMP/package" > "$install_log" 2>&1 || rc=$?
 
     if [ "$rc" = 0 ]; then
         set_installed_build "$ip" "$BUILD_ID"

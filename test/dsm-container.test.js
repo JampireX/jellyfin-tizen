@@ -161,7 +161,7 @@ test('certificate files missing in the container: a clear error (CERTS_DIR outsi
     const r = await run('bash', [SCRIPT], { env: { ...s.env, AUTHOR_PASSWORD: 'x' } });
 
     assert.strictEqual(r.code, 1);
-    assert.match(r.stderr, new RegExp(`author\\.p12 not found in ${s.certsDir}: is CERTS_DIR under WORK_DIR in Docker mode\\?`));
+    assert.match(r.stderr, new RegExp(`author\\.p12 not found in ${s.certsDir} `));
     assert.ok(!readLines(s.calls).some(c => c.startsWith('tizen package')), 'no packaging');
 });
 

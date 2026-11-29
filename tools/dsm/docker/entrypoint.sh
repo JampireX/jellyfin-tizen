@@ -14,7 +14,7 @@ UPDATER="${JELLYFIN_TIZEN_UPDATER:-updater}" # for tests
 UPDATER_PID=""
 
 # `docker stop` sends TERM to this script (PID 1, which has no default signal handlers): pass it on to a running
-# updater and wait for its cleanup (it removes the SDK container, the temporary files and the lock). bash runs a
+# updater and wait for its cleanup (it removes the temporary files and the lock, and the SDK container if a script is running in it). bash runs a
 # trap only after a foreground command exits, so everything long runs in the background with `wait`.
 stop() {
     trap '' TERM INT
