@@ -356,7 +356,11 @@
                     }
                 }
             },
-            onbufferingprogress: function () {},
+            onbufferingprogress: function (percent) {
+                if (active() && self._stalls) {
+                    self._stalls.percent = Number(percent) || 0;
+                }
+            },
             onbufferingcomplete: function () {
                 console.debug('[AVPlay] buffering complete');
                 if (active() && self._started) {
@@ -364,6 +368,7 @@
                     if (self._stalls && self._stalls.since !== null) {
                         self._stalls.lastEnd = Date.now();
                         self._stalls.totalMs += self._stalls.lastEnd - self._stalls.since;
+                        self._stalls.longestMs = Math.max(self._stalls.longestMs, self._stalls.lastEnd - self._stalls.since);
                         self._stalls.since = null;
                         console.debug('[AVPlay] buffering stops so far: ' + self._stalls.count + ', ' + seconds(self._stalls.totalMs) + ' s in total');
                     }
@@ -464,7 +469,7 @@
         this._started = false;
         this._paused = false;
         // Stalls of this stream, for the playback info
-        this._stalls = { count: 0, totalMs: 0, since: null, lastEnd: null, bitrate: null };
+        this._stalls = { count: 0, totalMs: 0, since: null, lastEnd: null, bitrate: null, percent: 0, longestMs: 0, startedAt: Date.now() };
         this._currentTime = Math.floor((options.playerStartPositionTicks || 0) / TICKS_PER_MS);
         this._duration = mediaSource.RunTimeTicks ? Math.floor(mediaSource.RunTimeTicks / TICKS_PER_MS) : null;
         this._seekAfterStart = null;
@@ -1343,6 +1348,14 @@
     T.addTexts('en', {
         statsVideo: 'Video',
         statsAudio: 'Audio {0}',
+        statsState: 'State',
+        statsStatePlaying: 'playing',
+        statsStatePaused: 'paused',
+        statsStateBuffering: 'buffering {0}%',
+        statsPosition: 'Position',
+        statsSession: 'Playing for',
+        statsLongest: 'Longest stop',
+        statsSeconds: '{0} s',
         statsStops: 'Buffering stops',
         statsStopsNow: '{0} ({1} s in total, buffering now)',
         statsStopsAgo: '{0} ({1} s in total, last {2} s ago)',
@@ -1353,6 +1366,14 @@
     T.addTexts('ru', {
         statsVideo: 'Видео',
         statsAudio: 'Аудио {0}',
+        statsState: 'Состояние',
+        statsStatePlaying: 'воспроизведение',
+        statsStatePaused: 'пауза',
+        statsStateBuffering: 'буферизация {0}%',
+        statsPosition: 'Позиция',
+        statsSession: 'Сеанс идёт',
+        statsLongest: 'Самая долгая остановка',
+        statsSeconds: '{0} с',
         statsStops: 'Остановки на буферизацию',
         statsStopsNow: '{0} (всего {1} с, идёт сейчас)',
         statsStopsAgo: '{0} (всего {1} с, последняя {2} с назад)',
@@ -1367,6 +1388,14 @@
 
     function seconds(ms) {
         return String(Math.round(ms / 1000));
+    }
+
+    // h:mm:ss
+    function clock(ms) {
+        var total = Math.max(0, Math.floor((ms || 0) / 1000));
+        var minutes = Math.floor(total / 60) % 60;
+        var secs = total % 60;
+        return Math.floor(total / 3600) + ':' + (minutes < 10 ? '0' : '') + minutes + ':' + (secs < 10 ? '0' : '') + secs;
     }
 
     // Bits per second the player measures while streaming, or 0
@@ -1404,6 +1433,15 @@
 
         if (stalls) {
             var now = Date.now();
+            var state = stalls.since !== null ? T.t('statsStateBuffering', stalls.percent)
+                : this._paused ? T.t('statsStatePaused') : T.t('statsStatePlaying');
+
+            stats.push({ label: T.t('statsState'), value: state });
+            stats.push({
+                label: T.t('statsPosition'),
+                value: clock(this._currentTime) + (this._duration ? ' / ' + clock(this._duration) : '')
+            });
+            stats.push({ label: T.t('statsSession'), value: clock(now - stalls.startedAt) });
             var total = stalls.totalMs + (stalls.since !== null ? now - stalls.since : 0);
             var text = String(stalls.count);
 
@@ -1414,6 +1452,10 @@
             }
 
             stats.push({ label: T.t('statsStops'), value: text });
+
+            if (stalls.lastEnd !== null) {
+                stats.push({ label: T.t('statsLongest'), value: T.t('statsSeconds', seconds(stalls.longestMs)) });
+            }
 
             if (stalls.bitrate) {
                 stats.push({ label: T.t('statsBitrate'), value: mbps(stalls.bitrate) });

@@ -443,7 +443,7 @@ test('audio tracks: Jellyfin stream index mapped to the AVPlay track; the defaul
     assert.deepStrictEqual(s.log.avplay.filter(c => c[0] === 'setSelectTrack').at(-1), ['setSelectTrack', 'AUDIO', 1]);
 
     const stats = await s.player.getStats();
-    assert.deepStrictEqual(plain(stats.categories[0].stats.map(x => x.label)), ['Video', 'Audio 1', 'Audio 2', 'Buffering stops'], 'the player and the play method are in Jellyfin Web\'s own row');
+    assert.deepStrictEqual(plain(stats.categories[0].stats.map(x => x.label)), ['Video', 'Audio 1', 'Audio 2', 'State', 'Position', 'Playing for', 'Buffering stops'], 'the player and the play method are in Jellyfin Web\'s own row');
 });
 
 test('audio tracks: AVPlay lists fewer tracks than the file has: matched by language; external ones not switched', async t => {
@@ -495,6 +495,17 @@ test('stats: buffering stops, the bitrate of the stream and the network speed', 
     s.av.fire('onbufferingstart');
     s.av.fire('onbufferingcomplete');
     assert.match(await row('Buffering stops'), /^2 \(\d+ s in total, last \d+ s ago\)$/);
+    assert.match(await row('Longest stop'), /^\d+ s$/);
+
+    // Live rows: state (with the buffering progress of the player), position
+    assert.strictEqual(await row('State'), 'playing');
+    s.av.fire('onbufferingstart');
+    s.av.fire('onbufferingprogress', 40);
+    assert.strictEqual(await row('State'), 'buffering 40%');
+    s.av.fire('onbufferingcomplete');
+    s.player.pause();
+    assert.strictEqual(await row('State'), 'paused');
+    assert.match(await row('Position'), /^0:00:\d\d( \/ \d+:\d\d:\d\d)?$/);
 });
 
 test('stats: in Russian', async t => {

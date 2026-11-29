@@ -270,7 +270,20 @@
     // The timer runs only while the overlay exists (Jellyfin Web removes it when the player page is left)
     var statsTimer = null;
 
+    // The overlay of Jellyfin Web is one narrow column that runs off a TV screen once the rows of the fork are
+    // added: two columns, a category is not split between them where the browser can avoid it
+    var STATS_CSS = [
+        '.playerStats-tv{max-width:94%}',
+        '.playerStats-tv .playerStats-stats{display:block;max-width:none;-webkit-column-count:2;column-count:2;-webkit-column-gap:2em;column-gap:2em}',
+        '.playerStats-tv .playerStats-stat{-webkit-column-break-inside:avoid;break-inside:avoid}',
+        '.playerStats-tv .playerStats-stat-header{-webkit-column-break-after:avoid;break-after:avoid}'
+    ].join('');
+
     function watchStats() {
+        if (page.querySelector('.playerStats')) {
+            T.addStyle('tizenStatsStyle', STATS_CSS);
+        }
+
         if (statsTimer !== null || !page.querySelector('.playerStats')) {
             return;
         }
