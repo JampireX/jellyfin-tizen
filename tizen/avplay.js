@@ -1340,8 +1340,29 @@
 
     // Statistics (playback info)
 
+    T.addTexts('en', {
+        statsVideo: 'Video',
+        statsAudio: 'Audio {0}',
+        statsStops: 'Buffering stops',
+        statsStopsNow: '{0} ({1} s in total, buffering now)',
+        statsStopsAgo: '{0} ({1} s in total, last {2} s ago)',
+        statsBitrate: 'Stream bitrate',
+        statsNetwork: 'Network speed',
+        statsMbps: '{0} Mbps'
+    });
+    T.addTexts('ru', {
+        statsVideo: 'Видео',
+        statsAudio: 'Аудио {0}',
+        statsStops: 'Остановки на буферизацию',
+        statsStopsNow: '{0} (всего {1} с, идёт сейчас)',
+        statsStopsAgo: '{0} (всего {1} с, последняя {2} с назад)',
+        statsBitrate: 'Битрейт потока',
+        statsNetwork: 'Скорость сети',
+        statsMbps: '{0} Мбит/с'
+    });
+
     function mbps(bitsPerSecond) {
-        return (bitsPerSecond / 1e6).toFixed(1) + ' Mbps';
+        return T.t('statsMbps', (bitsPerSecond / 1e6).toFixed(1));
     }
 
     function seconds(ms) {
@@ -1357,16 +1378,13 @@
 
     function networkSpeedText() {
         var speed = networkSpeed();
-        return speed > 0 ? ' (network ' + mbps(speed) + ')' : '';
+        return speed > 0 ? ' (network ' + (speed / 1e6).toFixed(1) + ' Mbps)' : '';
     }
 
     P.getStats = function () {
-        var stats = [{ label: 'Player', value: 'AVPlay' }];
-        var options = this._options;
-
-        if (options) {
-            stats.push({ label: 'Play method', value: options.playMethod });
-        }
+        // Jellyfin Web's own first row names the player and the play method: not repeated here (the method of
+        // streamInfo is "Transcode" also when only the audio is transcoded)
+        var stats = [];
 
         avplayTracks('VIDEO').concat(avplayTracks('AUDIO')).forEach(function (track) {
             var info = T.tryCall('track info', function () {
@@ -1375,9 +1393,9 @@
 
             // The values come from the file: the stats overlay inserts them as HTML
             if (track.type === 'VIDEO') {
-                stats.push({ label: 'Video', value: T.escapeHtml((info.fourCC || '') + ' ' + (info.Width || '?') + 'x' + (info.Height || '?')) });
+                stats.push({ label: T.t('statsVideo'), value: T.escapeHtml((info.fourCC || '') + ' ' + (info.Width || '?') + 'x' + (info.Height || '?')) });
             } else {
-                stats.push({ label: 'Audio ' + track.index, value: T.escapeHtml((info.fourCC || '') + ' ' + (info.channels || '?') + 'ch ' + (info.language || '')) });
+                stats.push({ label: T.t('statsAudio', track.index), value: T.escapeHtml((info.fourCC || '') + ' ' + (info.channels || '?') + 'ch ' + (info.language || '')) });
             }
         });
 
@@ -1390,21 +1408,23 @@
             var text = String(stalls.count);
 
             if (stalls.count) {
-                text += ' (' + seconds(total) + ' s in total';
-                text += stalls.since !== null ? ', buffering now)' : ', last ' + seconds(now - stalls.lastEnd) + ' s ago)';
+                text = stalls.since !== null
+                    ? T.t('statsStopsNow', stalls.count, seconds(total))
+                    : T.t('statsStopsAgo', stalls.count, seconds(total), seconds(now - stalls.lastEnd));
             }
 
-            stats.push({ label: 'Buffering stops', value: text });
+            stats.push({ label: T.t('statsStops'), value: text });
 
             if (stalls.bitrate) {
-                stats.push({ label: 'Stream bitrate', value: mbps(stalls.bitrate) });
+                stats.push({ label: T.t('statsBitrate'), value: mbps(stalls.bitrate) });
             }
         }
 
+        // Not every TV reports it (a QE55Q77A with Tizen 6 doesn't): the row is left out then
         var bandwidth = networkSpeed();
 
         if (bandwidth > 0) {
-            stats.push({ label: 'Network speed', value: mbps(bandwidth) });
+            stats.push({ label: T.t('statsNetwork'), value: mbps(bandwidth) });
         }
 
         return Promise.resolve({ categories: [{ type: 'media', stats: stats }] });

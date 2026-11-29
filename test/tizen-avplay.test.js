@@ -443,7 +443,7 @@ test('audio tracks: Jellyfin stream index mapped to the AVPlay track; the defaul
     assert.deepStrictEqual(s.log.avplay.filter(c => c[0] === 'setSelectTrack').at(-1), ['setSelectTrack', 'AUDIO', 1]);
 
     const stats = await s.player.getStats();
-    assert.deepStrictEqual(plain(stats.categories[0].stats.map(x => x.label)), ['Player', 'Play method', 'Video', 'Audio 1', 'Audio 2', 'Buffering stops']);
+    assert.deepStrictEqual(plain(stats.categories[0].stats.map(x => x.label)), ['Video', 'Audio 1', 'Audio 2', 'Buffering stops'], 'the player and the play method are in Jellyfin Web\'s own row');
 });
 
 test('audio tracks: AVPlay lists fewer tracks than the file has: matched by language; external ones not switched', async t => {
@@ -495,6 +495,18 @@ test('stats: buffering stops, the bitrate of the stream and the network speed', 
     s.av.fire('onbufferingstart');
     s.av.fire('onbufferingcomplete');
     assert.match(await row('Buffering stops'), /^2 \(\d+ s in total, last \d+ s ago\)$/);
+});
+
+test('stats: in Russian', async t => {
+    const s = await setup(t);
+    Object.defineProperty(s.w.navigator, 'language', { value: 'ru-RU', configurable: true });
+    await s.player.play(streamInfo());
+    s.av.fire('onevent', 'PLAYER_MSG_BITRATE_CHANGE', 'BITRATE:81436433');
+    s.av.fire('onbufferingstart');
+    s.av.fire('onbufferingcomplete');
+    const rows = Object.fromEntries((await s.player.getStats()).categories[0].stats.map(x => [x.label, x.value]));
+    assert.match(rows['Остановки на буферизацию'], /^1 \(всего \d+ с, последняя \d+ с назад\)$/);
+    assert.strictEqual(rows['Битрейт потока'], '81.4 Мбит/с');
 });
 
 test('stats: values from the file are escaped (the overlay inserts HTML)', async t => {
