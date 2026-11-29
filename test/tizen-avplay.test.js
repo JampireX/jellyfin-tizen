@@ -443,7 +443,7 @@ test('audio tracks: Jellyfin stream index mapped to the AVPlay track; the defaul
     assert.deepStrictEqual(s.log.avplay.filter(c => c[0] === 'setSelectTrack').at(-1), ['setSelectTrack', 'AUDIO', 1]);
 
     const stats = await s.player.getStats();
-    assert.deepStrictEqual(plain(stats.categories[0].stats.map(x => x.label)), ['Player', 'Play method', 'Video', 'Audio 1', 'Audio 2']);
+    assert.deepStrictEqual(plain(stats.categories[0].stats.map(x => x.label)), ['Player', 'Play method', 'Video', 'Audio 1', 'Audio 2', 'Buffering stops']);
 });
 
 test('audio tracks: AVPlay lists fewer tracks than the file has: matched by language; external ones not switched', async t => {
@@ -475,6 +475,26 @@ test('audio tracks: AVPlay lists fewer tracks than the file has: matched by lang
     assert.deepStrictEqual(s.log.avplay.filter(c => c[0] === 'setSelectTrack').at(-1), ['setSelectTrack', 'AUDIO', 2]);
     s.player.setAudioStreamIndex(4);
     assert.strictEqual(s.log.avplay.filter(c => c[0] === 'setSelectTrack').length, 2, 'external: no switch');
+});
+
+test('stats: buffering stops, the bitrate of the stream and the network speed', async t => {
+    const s = await setup(t);
+    await s.player.play(streamInfo());
+    const row = async label => (await s.player.getStats()).categories[0].stats.find(x => x.label === label)?.value;
+
+    assert.strictEqual(await row('Buffering stops'), '0');
+    assert.strictEqual(await row('Stream bitrate'), undefined);
+
+    s.av.fire('onevent', 'PLAYER_MSG_BITRATE_CHANGE', 'BITRATE:81436433');
+    assert.strictEqual(await row('Stream bitrate'), '81.4 Mbps');
+
+    s.av.fire('onbufferingstart');
+    s.av.fire('onbufferingstart');
+    assert.match(await row('Buffering stops'), /^1 \(\d+ s in total, buffering now\)$/);
+    s.av.fire('onbufferingcomplete');
+    s.av.fire('onbufferingstart');
+    s.av.fire('onbufferingcomplete');
+    assert.match(await row('Buffering stops'), /^2 \(\d+ s in total, last \d+ s ago\)$/);
 });
 
 test('stats: values from the file are escaped (the overlay inserts HTML)', async t => {

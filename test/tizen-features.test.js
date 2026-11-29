@@ -147,6 +147,56 @@ test('keys: during video playback - colors, digits, channels', async () => {
     assert.strictEqual(log.commands.length, 6);
 });
 
+test('keys: the playback info overlay is filled while the video is paused or buffering', async () => {
+    const env = makeEnv();
+    const { web, events } = await makeWeb(env, { playingVideo: () => true });
+    const { w, T } = env;
+    let paused = true;
+    const player = { id: 'p', paused: () => paused };
+    const updates = [];
+    web.playbackManager.getCurrentPlayer = () => player;
+    events.on(player, 'timeupdate', () => updates.push(1));
+
+    w.location.hash = '#/video';
+    assert.strictEqual(T.refreshStats(), false, 'no overlay');
+
+    // Like components/playerstats: shown at once, filled by the first time update
+    const overlay = w.document.createElement('div');
+    overlay.className = 'playerStats';
+    overlay.innerHTML = '<div class="playerStats-content"><div class="playerStats-stats"></div></div>';
+    w.document.body.appendChild(overlay);
+
+    assert.strictEqual(T.refreshStats(), true, 'paused');
+    assert.strictEqual(updates.length, 1);
+
+    // Playing and filled: the player sends its own updates
+    paused = false;
+    overlay.querySelector('.playerStats-stats').innerHTML = '<div>x</div>';
+    assert.strictEqual(T.refreshStats(), false);
+
+    // Playing but still empty (buffering)
+    overlay.querySelector('.playerStats-stats').innerHTML = '';
+    assert.strictEqual(T.refreshStats(), true);
+
+    // Hidden overlay, or another page
+    overlay.classList.add('hide');
+    assert.strictEqual(T.refreshStats(), false);
+    overlay.classList.remove('hide');
+    w.location.hash = '#/details?id=1';
+    assert.strictEqual(T.refreshStats(), false);
+    assert.strictEqual(updates.length, 2);
+
+    // On its own: once a second while the overlay exists
+    w.location.hash = '#/video';
+    await sleep(1300);
+    assert.ok(updates.length >= 3, 'the timer refreshes the overlay');
+    overlay.remove();
+    await sleep(1200);
+    const count = updates.length;
+    await sleep(1200);
+    assert.strictEqual(updates.length, count, 'the timer stops with the overlay');
+});
+
 test('keys: MediaPause is given to Jellyfin Web as the pause command (no KeyboardEvent.code before Chromium 48)', async () => {
     const env = makeEnv();
     await makeWeb(env);

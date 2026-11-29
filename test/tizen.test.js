@@ -479,6 +479,10 @@ test('Quick Connect: the code is shown on the login page, Jellyfin\'s dialog is 
     const page = loginPage(w);
     const log = [];
 
+    // Jellyfin Web starts asking the server for the state of the code (every 5 s) with the dialog
+    const polls = [];
+    const unrelated = w.setInterval(() => polls.push('other'), 20);
+    w.setInterval(() => polls.push('first'), 5000);
     const container = quickConnectDialog(w, '702855', log);
     // The observer runs before the next paint
     await Promise.resolve();
@@ -492,9 +496,15 @@ test('Quick Connect: the code is shown on the login page, Jellyfin\'s dialog is 
     assert.strictEqual(box.querySelector('.tizenQuickConnectDigits').textContent, '702855');
     assert.match(box.textContent, /^Quick Connect702855Enter this code/, 'title, code and the hint (in the language of the UI)');
 
-    // A new code replaces it
+    // A new code replaces it (and the server is no longer asked about the old one)
+    const cleared = [];
+    const nativeClear = w.clearInterval;
+    w.clearInterval = id => { cleared.push(id); nativeClear.call(w, id); };
+    const second = w.setInterval(() => polls.push('second'), 5000);
     quickConnectDialog(w, '111222', log);
     await sleep(0);
+    assert.strictEqual(cleared.length, 1, 'the timer of the first code');
+    assert.ok(!cleared.includes(second) && !cleared.includes(unrelated));
     assert.strictEqual(page.querySelectorAll('.tizenQuickConnectCode').length, 1);
     assert.strictEqual(page.querySelector('.tizenQuickConnectDigits').textContent, '111222');
 
@@ -503,8 +513,13 @@ test('Quick Connect: the code is shown on the login page, Jellyfin\'s dialog is 
     assert.ok(page.querySelector('.tizenQuickConnectCode'));
     const home = w.document.createElement('div');
     w.document.body.appendChild(home);
+    assert.strictEqual(cleared.length, 1, 'still asking while the login page is shown');
     home.dispatchEvent(new w.Event('viewshow', { bubbles: true }));
     assert.strictEqual(page.querySelector('.tizenQuickConnectCode'), null);
+    assert.deepStrictEqual(cleared.slice(1), [second], 'leaving the login page stops asking the server');
+    await sleep(60);
+    assert.ok(polls.includes('other') && !polls.includes('first'), 'other timers are untouched');
+    nativeClear.call(w, unrelated);
 });
 
 test('Quick Connect: other dialogs, or no login page, are left to Jellyfin Web', async () => {

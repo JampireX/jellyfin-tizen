@@ -216,4 +216,89 @@
             e.stopImmediatePropagation();
         }
     }, true);
+
+    // Jellyfin Web fills the playback info (stats) overlay on the player's 'timeupdate' only: opened while the video
+    // is paused or buffering - as it is after reaching the menu with the remote - it stays empty and looks broken.
+    // While the overlay is shown and the player sends no time updates, they are sent for it (once a second).
+    var STATS_REFRESH_INTERVAL = 1000;
+    // Kept: timers and observers may still fire while the page is being closed
+    var page = document;
+
+    function currentPlayer() {
+        var manager = T.web && T.web.playbackManager;
+
+        if (!manager) {
+            return null;
+        }
+
+        return T.tryCall('getCurrentPlayer', function () {
+            return typeof manager.getCurrentPlayer === 'function' ? manager.getCurrentPlayer() : manager._currentPlayer;
+        }, null) || null;
+    }
+
+    T.refreshStats = function () {
+        var overlay = page.querySelector('.playerStats:not(.hide)');
+        var events = T.web && T.web.events;
+
+        if (!overlay || !events || typeof events.trigger !== 'function' || !isVideoPage()) {
+            return false;
+        }
+
+        var player = currentPlayer();
+
+        if (!player) {
+            return false;
+        }
+
+        var content = overlay.querySelector('.playerStats-stats');
+        var isEmpty = !content || !content.innerHTML;
+        var isPaused = T.tryCall('player.paused', function () {
+            return typeof player.paused === 'function' && !!player.paused();
+        }, false);
+
+        if (!isEmpty && !isPaused) {
+            return false;
+        }
+
+        T.tryCall('stats timeupdate', function () {
+            events.trigger(player, 'timeupdate');
+        });
+
+        return true;
+    };
+
+    // The timer runs only while the overlay exists (Jellyfin Web removes it when the player page is left)
+    var statsTimer = null;
+
+    function watchStats() {
+        if (statsTimer !== null || !page.querySelector('.playerStats')) {
+            return;
+        }
+
+        statsTimer = setInterval(function () {
+            if (!page.querySelector('.playerStats')) {
+                clearInterval(statsTimer);
+                statsTimer = null;
+                return;
+            }
+
+            T.refreshStats();
+        }, STATS_REFRESH_INTERVAL);
+    }
+
+    // The overlay is appended to the body
+    function observeStats() {
+        if (!page.body || typeof MutationObserver !== 'function') {
+            return;
+        }
+
+        new MutationObserver(watchStats).observe(page.body, { childList: true });
+        watchStats();
+    }
+
+    if (page.body) {
+        observeStats();
+    } else {
+        page.addEventListener('DOMContentLoaded', observeStats);
+    }
 })(window.JellyfinTizen);

@@ -349,6 +349,10 @@
                 // While starting, the loading indicator is already shown
                 if (active() && self._started) {
                     self._setBuffering(true);
+                    if (self._stalls && self._stalls.since === null) {
+                        self._stalls.count++;
+                        self._stalls.since = Date.now();
+                    }
                 }
             },
             onbufferingprogress: function () {},
@@ -356,6 +360,11 @@
                 console.debug('[AVPlay] buffering complete');
                 if (active() && self._started) {
                     self._setBuffering(false);
+                    if (self._stalls && self._stalls.since !== null) {
+                        self._stalls.lastEnd = Date.now();
+                        self._stalls.totalMs += self._stalls.lastEnd - self._stalls.since;
+                        self._stalls.since = null;
+                    }
                 }
             },
             oncurrentplaytime: function (ms) {
@@ -373,6 +382,10 @@
             },
             onevent: function (type, data) {
                 console.debug('[AVPlay] event ' + type + ' ' + (data || ''));
+                var bitrate = /BITRATE:(\d+)/.exec(String(data || ''));
+                if (active() && self._stalls && bitrate && String(type).indexOf('BITRATE') !== -1) {
+                    self._stalls.bitrate = Number(bitrate[1]);
+                }
             },
             onerror: function (type) {
                 if (active()) {
@@ -448,6 +461,8 @@
         this._isVideo = isVideo;
         this._started = false;
         this._paused = false;
+        // Stalls of this stream, for the playback info
+        this._stalls = { count: 0, totalMs: 0, since: null, lastEnd: null, bitrate: null };
         this._currentTime = Math.floor((options.playerStartPositionTicks || 0) / TICKS_PER_MS);
         this._duration = mediaSource.RunTimeTicks ? Math.floor(mediaSource.RunTimeTicks / TICKS_PER_MS) : null;
         this._seekAfterStart = null;
@@ -1323,6 +1338,14 @@
 
     // Statistics (playback info)
 
+    function mbps(bitsPerSecond) {
+        return (bitsPerSecond / 1e6).toFixed(1) + ' Mbps';
+    }
+
+    function seconds(ms) {
+        return String(Math.round(ms / 1000));
+    }
+
     P.getStats = function () {
         var stats = [{ label: 'Player', value: 'AVPlay' }];
         var options = this._options;
@@ -1343,6 +1366,34 @@
                 stats.push({ label: 'Audio ' + track.index, value: T.escapeHtml((info.fourCC || '') + ' ' + (info.channels || '?') + 'ch ' + (info.language || '')) });
             }
         });
+
+        // Why the video stops to buffer: the bitrate of the stream against what the network delivers
+        var stalls = this._stalls;
+
+        if (stalls) {
+            var now = Date.now();
+            var total = stalls.totalMs + (stalls.since !== null ? now - stalls.since : 0);
+            var text = String(stalls.count);
+
+            if (stalls.count) {
+                text += ' (' + seconds(total) + ' s in total';
+                text += stalls.since !== null ? ', buffering now)' : ', last ' + seconds(now - stalls.lastEnd) + ' s ago)';
+            }
+
+            stats.push({ label: 'Buffering stops', value: text });
+
+            if (stalls.bitrate) {
+                stats.push({ label: 'Stream bitrate', value: mbps(stalls.bitrate) });
+            }
+        }
+
+        var bandwidth = Number(T.tryCall('CURRENT_BANDWIDTH', function () {
+            return avplay().getStreamingProperty('CURRENT_BANDWIDTH');
+        }, null));
+
+        if (bandwidth > 0) {
+            stats.push({ label: 'Network speed', value: mbps(bandwidth) });
+        }
 
         return Promise.resolve({ categories: [{ type: 'media', stats: stats }] });
     };

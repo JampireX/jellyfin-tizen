@@ -214,12 +214,42 @@
     // The server forgets a code after 10 minutes
     var QUICK_CONNECT_CODE_LIFETIME = 10 * 60 * 1000;
 
+    // Jellyfin Web asks the server for the state of a code every 5 s until it is authorized or refused. Its dialog is
+    // modal; without it the login page can be left (another server chosen) and the timer went on for 10 minutes -
+    // a code authorized later would have signed the TV in to the server that was left. The timer isn't reachable
+    // from outside, so the timers started around the dialog are remembered and stopped with the shown code.
+    var QUICK_CONNECT_POLL_INTERVAL = 5000;
+    var QUICK_CONNECT_POLL_WINDOW = 3000;
+    var recentTimers = [];
+    var nativeSetInterval = window.setInterval;
+
+    window.setInterval = function (handler, delay) {
+        var id = nativeSetInterval.apply(window, arguments);
+
+        if (Number(delay) === QUICK_CONNECT_POLL_INTERVAL) {
+            recentTimers.push({ id: id, at: T.now() });
+            if (recentTimers.length > 20) {
+                recentTimers.shift();
+            }
+        }
+
+        return id;
+    };
+
+    function stopQuickConnectPolling(box) {
+        (box.tizenTimers || []).forEach(function (id) {
+            clearInterval(id);
+        });
+        box.tizenTimers = [];
+    }
+
     // Remove the shown codes, except a recent one in the view `keep` (closing the dialog goes back in the history,
     // which shows the login page again)
     function removeQuickConnectCodes(keep) {
         var boxes = document.querySelectorAll('.tizenQuickConnectCode');
         for (var i = 0; i < boxes.length; i++) {
             if (!keep || !keep.contains(boxes[i]) || T.now() - boxes[i].tizenShownAt > QUICK_CONNECT_CODE_LIFETIME) {
+                stopQuickConnectPolling(boxes[i]);
                 boxes[i].parentNode.removeChild(boxes[i]);
             }
         }
@@ -237,6 +267,12 @@
         box.querySelector('.tizenQuickConnectDigits').textContent = code;
         box.querySelector('.fieldDescription').textContent = T.t('quickConnectHint');
         box.tizenShownAt = T.now();
+        box.tizenTimers = recentTimers.filter(function (timer) {
+            return box.tizenShownAt - timer.at <= QUICK_CONNECT_POLL_WINDOW;
+        }).map(function (timer) {
+            return timer.id;
+        });
+        recentTimers = [];
         button.parentNode.insertBefore(box, button.nextSibling);
         console.log('[Tizen] Quick Connect code on the login page');
     }
