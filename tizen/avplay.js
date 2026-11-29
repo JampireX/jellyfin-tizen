@@ -345,7 +345,8 @@
 
         return {
             onbufferingstart: function () {
-                console.debug('[AVPlay] buffering');
+                // With the network speed the player measures: the log then shows why the video stops
+                console.debug('[AVPlay] buffering' + (self._started ? networkSpeedText() : ''));
                 // While starting, the loading indicator is already shown
                 if (active() && self._started) {
                     self._setBuffering(true);
@@ -364,6 +365,7 @@
                         self._stalls.lastEnd = Date.now();
                         self._stalls.totalMs += self._stalls.lastEnd - self._stalls.since;
                         self._stalls.since = null;
+                        console.debug('[AVPlay] buffering stops so far: ' + self._stalls.count + ', ' + seconds(self._stalls.totalMs) + ' s in total');
                     }
                 }
             },
@@ -1346,6 +1348,18 @@
         return String(Math.round(ms / 1000));
     }
 
+    // Bits per second the player measures while streaming, or 0
+    function networkSpeed() {
+        return Number(T.tryCall('CURRENT_BANDWIDTH', function () {
+            return avplay().getStreamingProperty('CURRENT_BANDWIDTH');
+        }, null)) || 0;
+    }
+
+    function networkSpeedText() {
+        var speed = networkSpeed();
+        return speed > 0 ? ' (network ' + mbps(speed) + ')' : '';
+    }
+
     P.getStats = function () {
         var stats = [{ label: 'Player', value: 'AVPlay' }];
         var options = this._options;
@@ -1387,9 +1401,7 @@
             }
         }
 
-        var bandwidth = Number(T.tryCall('CURRENT_BANDWIDTH', function () {
-            return avplay().getStreamingProperty('CURRENT_BANDWIDTH');
-        }, null));
+        var bandwidth = networkSpeed();
 
         if (bandwidth > 0) {
             stats.push({ label: 'Network speed', value: mbps(bandwidth) });
