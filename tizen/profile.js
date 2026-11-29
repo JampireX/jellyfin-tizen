@@ -12,6 +12,10 @@
  * Audio: Jellyfin Web already lets the TV play AC3/E-AC3 (also Dolby Atmos in E-AC3) with up to 6 channels or as many
  * as the TV reports. It turns DTS off for every Tizen 4+ TV (2018-2022 models have no DTS); 2023+ TVs (Tizen 7+) that
  * report DTS get it back.
+ *
+ * Audio the TV can't play (DTS, TrueHD) is transcoded by the server to the first audio codec of the HLS profile.
+ * Jellyfin Web puts AAC first; Samsung TVs fail on streams with video copied and audio transcoded to multichannel AAC
+ * (endless buffering). Dolby Digital goes first instead: the TV plays it natively and passes 5.1 on to a soundbar.
  */
 (function (T) {
     'use strict';
@@ -126,6 +130,29 @@
         });
     }
 
+    // Audio codecs the server transcodes to, best first (only those Jellyfin Web already lists are moved)
+    var TRANSCODING_AUDIO = ['ac3', 'eac3'];
+
+    // Put Dolby Digital first in the audio codecs of the HLS video transcoding profiles
+    function preferDolbyTranscoding(profile) {
+        (profile.TranscodingProfiles || []).forEach(function (p) {
+            if (p.Type !== 'Video' || String(p.Protocol).toLowerCase() !== 'hls' || !p.AudioCodec) {
+                return;
+            }
+
+            var codecs = splitList(p.AudioCodec);
+            var preferred = TRANSCODING_AUDIO.filter(function (c) {
+                return codecs.indexOf(c) !== -1;
+            });
+
+            if (preferred.length) {
+                p.AudioCodec = preferred.concat(codecs.filter(function (c) {
+                    return preferred.indexOf(c) === -1;
+                })).join(',');
+            }
+        });
+    }
+
     function addAudioCodec(profile, codec, containers) {
         (profile.DirectPlayProfiles || []).forEach(function (p) {
             if (p.Type !== 'Video' || !p.AudioCodec) {
@@ -211,6 +238,8 @@
                     }
                 });
             }
+
+            preferDolbyTranscoding(profile);
 
             var size = maxVideoSize();
 

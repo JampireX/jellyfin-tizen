@@ -46,6 +46,26 @@ test('profile: nothing removed when the TV supports it or the probe is not trust
     assert.strictEqual(p.DirectPlayProfiles[1].VideoCodec, 'h264,hevc,av1');
 });
 
+test('profile: audio is transcoded to Dolby Digital before AAC (5.1 kept, multichannel AAC over HLS fails on Samsung)', () => {
+    const build = () => ({
+        DirectPlayProfiles: [],
+        TranscodingProfiles: [
+            { Container: 'ts', Type: 'Audio', Protocol: 'hls', AudioCodec: 'aac' },
+            { Container: 'mp4', Type: 'Video', Protocol: 'hls', VideoCodec: 'hevc,h264', AudioCodec: 'aac,mp3,ac3,eac3,opus' },
+            { Container: 'ts', Type: 'Video', Protocol: 'hls', VideoCodec: 'h264', AudioCodec: 'aac,mp3,ac3' },
+            { Container: 'ts', Type: 'Video', Protocol: 'hls', VideoCodec: 'h264', AudioCodec: 'aac,mp3' },
+            { Container: 'mp4', Type: 'Video', Protocol: 'http', VideoCodec: 'h264', AudioCodec: 'aac,ac3' }
+        ],
+        CodecProfiles: []
+    });
+    const env = makeEnv({ codecs: ['avc1', 'hvc1'] });
+    const p = plain(env.w.NativeShell.AppHost.getDeviceProfile(build));
+
+    assert.deepStrictEqual(p.TranscodingProfiles.map(x => x.AudioCodec),
+        ['aac', 'ac3,eac3,aac,mp3,opus', 'ac3,aac,mp3', 'aac,mp3', 'aac,ac3'],
+        'only HLS video profiles that already list AC3/E-AC3; nothing is added');
+});
+
 test('profile: video size limited to what the panel decodes', async () => {
     const limit = p => plain(p).CodecProfiles.find(x => !x.Codec && x.Conditions.some(c => c.Property === 'Width'));
 
